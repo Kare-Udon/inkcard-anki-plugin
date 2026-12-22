@@ -10,9 +10,23 @@ from __future__ import annotations
 import math
 import re
 from html.parser import HTMLParser
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from ..adapter import AnkiAdapterError
+from .application_context import (
+    capture_collection_context,
+    capture_last_review_time_source,
+)
 from .compatibility import (
     SUPPORTED_ANKI_BUILD,
     SUPPORTED_ANKI_VERSION,
@@ -20,7 +34,6 @@ from .compatibility import (
     CompatibilityError,
     require_anki_compatibility,
 )
-from .application_context import capture_collection_context, capture_last_review_time_source
 from .day_calendar import local_day_boundaries
 from .models import (
     CardSnapshot,
@@ -35,7 +48,7 @@ from .models import (
     SnapshotManifest,
     TypedSnapshot,
 )
-
+from .rich_cards import TooComplex, extract_rich, fit_record, wants_rich
 
 _MISSING = object()
 _MEDIA_TOKEN_RE = re.compile(
@@ -1102,27 +1115,67 @@ class Anki260801Adapter:
         card_id = _safe_id(_first(card, "id", "card_id"))
         question_raw = _rendered(card, "question")
         answer_raw = _rendered(card, "answer")
-        question, question_media = _clean_text(question_raw)
-        answer, answer_media = _clean_text(answer_raw)
         if question_raw is None or answer_raw is None:
             return None, (SkipReason.UNKNOWN_TEMPLATE.value,)
+        rich = (wants_rich(question_raw), wants_rich(answer_raw))
+        # 富文本必须先处理可见性，不能用去标签后的字符串充当回退。
+        question, question_media = (
+            (None, False) if rich[0] else _clean_text(question_raw)
+        )
+        answer, answer_media = (None, False) if rich[1] else _clean_text(answer_raw)
         question_blocks = answer_blocks = None
         media_assets = ()
-        if question_media or answer_media:
-            from .media_lab import extract_side
+        if any(rich) or question_media or answer_media:
+
+            def side(raw, formatted, media, plain):
+                if formatted:
+                    return extract_rich(raw, collection)
+                if media or not any(rich):
+                    from .media_lab import extract_side
+
+                    return extract_side(raw, collection)
+                return (
+                    ([{"type": "text", "text": plain}] if plain else []),
+                    [],
+                    False,
+                    bool(plain),
+                )
+
             try:
-                question_blocks, question_assets, question_audio, question_content = extract_side(question_raw, collection)
-                answer_blocks, answer_assets, answer_audio, answer_content = extract_side(answer_raw, collection)
+                question_blocks, question_assets, question_audio, question_content = (
+                    side(question_raw, rich[0], question_media, question)
+                )
+                answer_blocks, answer_assets, answer_audio, answer_content = side(
+                    answer_raw, rich[1], answer_media, answer
+                )
+            except TooComplex:
+                return None, (SkipReason.UNKNOWN_TEMPLATE.value,)
             except (ValueError, OSError, AttributeError):
                 return None, (SkipReason.MEDIA_REFERENCE.value,)
-            if (question_audio and not question_content) or (answer_audio and not answer_content):
+            if (question_audio and not question_content) or (
+                answer_audio and not answer_content
+            ):
                 return None, (SkipReason.AUDIO_ONLY_SIDE.value,)
             if not question_blocks or not answer_blocks:
                 return None, (SkipReason.MEDIA_ONLY.value,)
             media_assets = tuple(question_assets + answer_assets)
+
             # 纯文本回退也使用替换后的正文，不泄漏播放标记或音频文件名。
-            question, answer = (" ".join("".join(b.get("text", "[图片]") for b in blocks).split())
-                                for blocks in (question_blocks, answer_blocks))
+            def fallback(blocks):
+                if any(rich) and len(blocks) == 1 and blocks[0]["type"] == "text":
+                    return blocks[0]["text"]
+                return " ".join(
+                    "".join(b.get("text", "[图片]") for b in blocks).split()
+                )
+
+            question, answer = fallback(question_blocks), fallback(answer_blocks)
+            if any(rich):
+                try:
+                    question_blocks, answer_blocks = fit_record(
+                        question, answer, question_blocks, answer_blocks
+                    )
+                except TooComplex:
+                    return None, (SkipReason.UNKNOWN_TEMPLATE.value,)
         if not question:
             return None, (SkipReason.EMPTY_QUESTION.value,)
         if not answer:

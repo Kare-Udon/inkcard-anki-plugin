@@ -18,6 +18,8 @@ from ..storage import StorageError
 from .operations import OperationState
 from .snapshot_jobs import SnapshotCaptureDeferred, SnapshotJobState
 
+PREPARED_SCHEMA = "inkcards-prepared-v3"
+
 
 @dataclass(frozen=True)
 class SourceSignature:
@@ -100,9 +102,12 @@ class PreparedSync:
         self._host_available = host_available
         try:
             saved = json.loads(self.path.read_text())
-            self._saved = (
-                saved if saved.get("schema") == "inkcards-prepared-v2" else None
-            )
+            self._saved = saved if saved.get("schema") == PREPARED_SCHEMA else None
+            if saved.get("schema") == "inkcards-prepared-v2":
+                # 旧版本的纯文本可能已经把隐藏字段展平。保留源变更检测依据，
+                # 重新导出卡面，不沿用旧的免拉取证明，也不删除在途评分依赖的快照。
+                self._signature = saved.get("signature")
+                self._generation = saved.get("generation")
         except (OSError, ValueError, AttributeError):
             self._saved = None
         bases = (self._saved or {}).get("fast_bases", {})
@@ -377,7 +382,7 @@ class PreparedSync:
             )
             self.runtime.router.snapshot_files_service._prepare_snapshot(snapshot)
             saved = {
-                "schema": "inkcards-prepared-v2",
+                "schema": PREPARED_SCHEMA,
                 "signature": self._signature,
                 "generation": publication.snapshot_generation,
                 "scope_id": publication.scope_id,

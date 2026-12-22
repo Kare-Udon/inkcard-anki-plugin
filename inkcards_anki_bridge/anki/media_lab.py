@@ -6,8 +6,8 @@ import hashlib
 import io
 import json
 import os
-import tempfile
 import re
+import tempfile
 import unicodedata
 from collections import OrderedDict
 from copy import deepcopy
@@ -15,6 +15,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 from threading import RLock
 from urllib.parse import unquote
+
+from .rich_cards import AUDIO_TOKEN_RE
 
 try:
     from PIL import Image, ImageOps
@@ -40,7 +42,6 @@ MAX_PACK = 98304
 _CONVERTED = OrderedDict()
 _MAX_CONVERTED = 512
 _CONVERTED_LOCK = RLock()
-AUDIO_TOKEN_RE = re.compile(r'\[sound:[^\]]+\]|\[anki:play:[qa]:\d+\]', re.IGNORECASE)
 
 
 def sha(raw):

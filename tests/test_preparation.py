@@ -1,6 +1,7 @@
 """设备到来前准备、短轮询、旧结果失效和跨进程恢复。"""
 
 import dataclasses
+import json
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -274,6 +275,42 @@ def test_restart_validates_and_reuses_prepared_version(scene):
     assert status == 200
     assert ready["snapshot_id"] == jobs[-1].result.snapshot_id
     assert len(jobs) == 1
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_before_rich_layout_restart_rebuilds_without_reusing_old_text(
+    scene, tmp_path, changed
+):
+    runtime, scanner, prepare, jobs = scene
+    media = tmp_path / "media"
+    media.mkdir()
+    original = SourceSignature("before", str(media), media_signature(media), 2**31)
+    prepare.tick()
+    scanner.finish(original)
+    complete(runtime, prepare, jobs[-1])
+    prepare.close()
+    saved = json.loads(prepare.path.read_text())
+    base = saved["snapshot_id"]
+    assert base in saved["fast_bases"]
+    saved["schema"] = "inkcards-prepared-v2"
+    prepare.path.write_text(json.dumps(saved))
+
+    restarted = PreparedSync(runtime, scanner)
+    runtime._preparation = restarted
+    restarted.tick()
+    scanner.finish(
+        dataclasses.replace(original, signature="after") if changed else original
+    )
+    assert len(jobs) == 2, "旧快照可能已将隐藏段落展开，升级后要从 Anki 重新导出"
+    assert runtime.collection_generation == int(changed), (
+        "升级排版本身不代表 Anki 卡库变动"
+    )
+    assert runtime.refresh_pull(**args(runtime))[0] == 202
+    with patch.object(
+        runtime.store, "snapshot_has_only_own_reviews", return_value=True
+    ):
+        assert not restarted.can_skip_pull("device-a", "session-a", base)
+    assert runtime.store.get_snapshot(base).snapshot_id == base
 
 
 def test_media_change_advances_generation_and_rebuilds_before_ready(scene):
