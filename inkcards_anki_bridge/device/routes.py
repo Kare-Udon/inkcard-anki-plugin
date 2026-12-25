@@ -10,10 +10,12 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 import hashlib
+import re
 import json
 import threading
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from .. import __version__
 from ..domain.sync_gate import LUA_SAFE_INTEGER_MAX, ImmutableReviewEvent
 from ..services.inbox import InboxService
 from ..logging_control import AddonLogger
@@ -81,7 +83,7 @@ class DeviceRouter:
             "/v2/pull/commit",
             "/v2/artifacts/open",
             "/v2/artifacts/manifest",
-            "/v2/artifacts/file",
+            "/v2/artifacts/file", "/v2/artifacts/batch", "/v2/artifacts/present",
             "/v2/artifacts/commit",
             "/v2/artifacts/status",
             "/v2/override/prepare",
@@ -149,6 +151,7 @@ class DeviceRouter:
         self.route_table = {
             ("POST", "/v2/pair"): self._pair,
             ("POST", "/v2/pair/confirm"): self._pair_confirm,
+            ("POST", "/v2/discover"): self._discover,
             ("POST", "/v2/handshake"): self._handshake,
             ("POST", "/v2/diagnostics/report"): self._flight_report,
             ("POST", "/v2/reviews"): self._reviews,
@@ -172,6 +175,8 @@ class DeviceRouter:
                 ("POST", "/v2/artifacts/open"): self._artifacts_open,
                 ("POST", "/v2/artifacts/manifest"): self._artifacts_manifest,
                 ("POST", "/v2/artifacts/file"): self._artifacts_file,
+                ("POST", "/v2/artifacts/batch"): self._artifacts_batch,
+                ("POST", "/v2/artifacts/present"): self._artifacts_present,
                 ("POST", "/v2/artifacts/commit"): self._artifacts_commit,
                 ("POST", "/v2/artifacts/status"): self._artifacts_status,
             })
@@ -246,7 +251,7 @@ class DeviceRouter:
         """artifact body 采用 64 KiB 上限，既有路由保留原配置。"""
 
         if method.upper() == "POST" and path in {
-            "/v2/artifacts/open", "/v2/artifacts/manifest", "/v2/artifacts/file",
+            "/v2/artifacts/open", "/v2/artifacts/manifest", "/v2/artifacts/file", "/v2/artifacts/batch", "/v2/artifacts/present",
             "/v2/artifacts/commit", "/v2/artifacts/status",
         }:
             return 64 * 1024
@@ -264,7 +269,7 @@ class DeviceRouter:
         response = self._dispatch(method, path, headers, body)
         if self.sync_observer is not None and path in {
             "/v2/pull/refresh", "/v2/pull/open", "/v2/pull/page", "/v2/pull/commit",
-            "/v2/artifacts/open", "/v2/artifacts/manifest", "/v2/artifacts/file",
+            "/v2/artifacts/open", "/v2/artifacts/manifest", "/v2/artifacts/file", "/v2/artifacts/batch", "/v2/artifacts/present",
             "/v2/artifacts/commit", "/v2/artifacts/status",
         }:
             if response.status >= 400 and response.status not in {401, 403}:
@@ -278,7 +283,7 @@ class DeviceRouter:
                     pass
             elif response.status == 200 and path in {
                 "/v2/pull/open", "/v2/pull/page", "/v2/artifacts/open",
-                "/v2/artifacts/manifest", "/v2/artifacts/file",
+                "/v2/artifacts/manifest", "/v2/artifacts/file", "/v2/artifacts/batch", "/v2/artifacts/present",
             }:
                 self.sync_observer("downloading")
         return response
@@ -330,6 +335,19 @@ class DeviceRouter:
         if self.logger.enabled("error"):
             self.logger.emit("error", "device", "route_failure", **self.logger.exception_fields(error, stage="route_dispatch"))
         return self._error(code, status, status == 503)
+
+    def _discover(self, headers: Mapping[str, Any], raw: bytes) -> RouteResponse:
+        fields = {"device_id", "nonce"}
+        body = self._body(raw, required=fields, allowed=fields)
+        device = self._text(body["device_id"], maximum=128)
+        nonce = body["nonce"]
+        endpoint = headers.get("X-InkCards-Local")
+        if not endpoint or not isinstance(nonce, str) or not re.fullmatch("[0-9a-f]{32}", nonce):
+            raise RouteError("invalid_discovery", status=400)
+        proof = self.store.discovery_proof(device, nonce, endpoint)
+        if proof is None:
+            raise RouteError("discovery_unknown_device", status=403)
+        return self._response(200, {"endpoint": endpoint, "proof": proof})
 
     def _pair(self, _: Mapping[str, Any], raw: bytes) -> RouteResponse:
         body = self._body(raw, required={"code", "device_id"}, allowed={"code", "device_id", "pairing_id", "token", "name"})
@@ -405,9 +423,18 @@ class DeviceRouter:
         next_sequence = max(session.high_water + 1, requested_next)
         if next_sequence > LUA_SAFE_INTEGER_MAX:
             raise RouteError("invalid_next_sequence")
+        # 旧设备不会上报，不能据此拒收尚未交付的评分。
+        version = next((v for k, v in headers.items() if k.lower() == "x-inkcards-version"), None)
+        notice = "unknown"
+        if isinstance(version, str) and re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){2}", version):
+            notice = "old" if tuple(map(int, version.split("."))) < (0, 2, 98) else None
+        if self.sync_observer is not None:
+            self.sync_observer("compatibility", notice=notice)
         return self._response(
             200,
             {
+                "plugin_version": __version__,
+                "device_update_required": notice == "old",
                 "protocol": "x4-2",
                 "profile_id": principal.profile_id,
                 "device_id": principal.device_id,
@@ -430,6 +457,7 @@ class DeviceRouter:
                     "pull": self.snapshot_service is not None,
                     "pull_refresh": self.refresh_handler is not None,
                     "snapshot_files_v1": self.snapshot_files_service is not None,
+                    "artifact_batch_v1": self.snapshot_files_service is not None,
                     "delta_descriptor_pages": self.snapshot_files_service is not None,
                     "ratings_only_sync": self.skip_pull_reader is not None,
                     "override": False,
@@ -706,6 +734,26 @@ class DeviceRouter:
             "Content-Type": "application/octet-stream",
             "Content-Length": str(len(package)),
             "Connection": "close",
+        })
+
+    def _artifacts_present(self, headers: Mapping[str, Any], raw: bytes) -> RouteResponse:
+        return self._artifacts_batch(headers, raw, inventory=True)
+
+    def _artifacts_batch(self, headers: Mapping[str, Any], raw: bytes, *, inventory: bool = False) -> RouteResponse:
+        keys = {"device_id", "session_id", "transfer_id", "file_ids"}
+        body = self._artifact_body(raw, required=keys, allowed=keys)
+        principal, session_id = self._authenticated(headers, body)
+        if self.snapshot_files_service is None:
+            raise RouteError("capability_unavailable", status=503)
+        data = self.snapshot_files_service.batch(
+            device_id=principal.device_id, session_id=session_id,
+            transfer_id=self._text(body["transfer_id"], code="invalid_transfer_id", maximum=128),
+            file_ids=body["file_ids"], inventory=inventory,
+        )
+        if inventory:
+            return self._response(200, {"transfer_id": body["transfer_id"], "count": len(body["file_ids"])})
+        return RouteResponse(200, data, {
+            "Content-Type": "application/octet-stream", "Content-Length": str(len(data)), "Connection": "close",
         })
 
     def _artifacts_commit(self, headers: Mapping[str, Any], raw: bytes) -> RouteResponse:

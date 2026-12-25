@@ -1,0 +1,5 @@
+zeroconf 0.154.1 (LGPL-2.1-or-later) https://pypi.org/project/zeroconf/0.154.1/
+ifaddr 0.2.0 (MIT) https://pypi.org/project/ifaddr/0.2.0/
+Pure Python sources in vendor/lan. Modified 2026-12-23 for package-relative imports only
+(ifaddr/__init__.py, _posix.py, _win32.py and zeroconf/_utils/net.py).
+No native extensions, test suite or optional netifaces wrapper included.

@@ -57,6 +57,7 @@ _ERROR_LABELS = {
     "sync_policy_save_failed": "排除设置未保存，已保留原值；请检查电脑端存储后重试。",
     "snapshot_refresh_scope_changed": "同步准备期间范围已变化，设备原卡库保留；请重新同步。",
     "scope_too_large": "牌组选择数量超过上限，请减少牌组数量。",
+    "artifact_file_count_limit": "同步数据超过 8192 个分包，请减少所选牌组后重试。",
     "snapshot_limit_exceeded": "所选牌组超过当前快照卡片上限。",
     "source_scan_too_large": "源 Anki 库超过安全扫描预算；排除牌组无法缩小源库扫描范围。请减少源库卡片量或更新支持版本。",
     "snapshot_content_unsupported": "部分牌组内容暂不支持同步，请查看受影响牌组并排除后重试。",
@@ -328,6 +329,7 @@ class StatusView:
     lan_notice: str
     lan_enabled: bool
     lan_known: bool
+    discovery_text: str = ""
 
     def delivery_counts(self) -> Dict[str, int]:
         return {item.key: item.count for item in self.delivery}
@@ -486,6 +488,14 @@ def _sync_error_text(value: Any) -> str:
     return "同步遇到问题，请在设备端查看状态。"
 
 
+def device_version_message(notice: Optional[str]) -> str:
+    if notice == "unknown":
+        return "设备未上报版本，请确认已打开墨卡 0.2.98 或更高版本。"
+    if notice == "old":
+        return "设备端墨卡版本过旧，请更新至 0.2.98 或更高版本。"
+    return ""
+
+
 def build_sync_overview(
     status: Any,
     devices: Sequence[DeviceItem],
@@ -566,13 +576,35 @@ def build_sync_overview(
 
     preparation = _mapping(raw.get("preparation"))
     # 背景准备与设备传输分别展示，不把旧的“同步完成”误报为新版已就绪。
-    if paired and sync.get("state") not in {"active", "running", "syncing"}:
+    if paired and (sync.get("stage") == "preparing" or sync.get("state") not in {"active", "running", "syncing"}):
         prepared_state = preparation.get("state")
-        if prepared_state == "preparing":
-            headline = "正在后台准备同步数据"
-            detail = {"scanning": "正在检查卡片与媒体变化。",
-                      "exporting": "正在准备卡片和图片，设备可稍后同步。",
-                      "packing": "正在生成传输包。"}.get(preparation.get("stage"), "正在准备同步数据。")
+        if prepared_state == "idle" and sync.get("state") in {None, "idle", "completed"}:
+            headline = "等待设备发起同步"
+            detail = "尚未开始准备卡片。若设备连接超时，请核对电脑地址和 Wi-Fi。"
+        elif prepared_state == "preparing":
+            stage = preparation.get("stage")
+            headline = {
+                "waiting_host": "等待 Anki 空闲",
+                "scanning": "正在检查卡片和媒体变化",
+                "exporting": "正在检查卡片并更新卡面",
+                "publishing": "正在整理复习记录和快照",
+                "packing": "正在生成传输包",
+            }.get(stage, "正在准备同步数据")
+            parts = []
+            if stage == "waiting_host":
+                parts.append("请回到 Anki 牌组列表，等待 AnkiWeb 同步结束")
+            done, total = preparation.get("completed"), preparation.get("total")
+            if type(done) is int and type(total) is int and 0 <= done < total:
+                parts.append(f"已检查 {done} / {total} 张")
+                reused = preparation.get("reused_faces")
+                if type(reused) is int and 0 <= reused <= done:
+                    parts.append(f"已复用 {reused} 张卡面")
+            elapsed = preparation.get("elapsed_seconds")
+            if type(elapsed) is int:
+                parts.append(f"已用 {elapsed} 秒")
+            if stage != "waiting_host":
+                parts.append("请保持 Anki 打开，设备超时后可重试")
+            detail = " · ".join(parts)
         elif prepared_state == "ready":
             headline = "数据已准备好 · 等待设备同步"
             detail = "图片和传输包已在电脑端生成，设备同步时直接领取。"
@@ -604,6 +636,9 @@ def build_sync_overview(
             "idle": "暂无同步记录",
             "ready": "暂无同步记录",
         }.get(recent_state, "同步状态未知")
+    notice = device_version_message(raw.get("device_version_notice"))
+    if notice and paired:
+        detail = notice + "\n" + detail
     return SyncOverview(
         headline=headline,
         detail=detail,
@@ -686,7 +721,12 @@ def build_status_view(
         lan_notice = "当前仅监听本机，局域网设备无法连接。"
     else:
         lan_notice = "当前允许局域网设备连接；配置变更需重启 Anki 才生效。"
+    discovery = _mapping(raw.get("discovery"))
+    discovery_text = ""
+    if discovery:
+        discovery_text = ("自动寻址已启用" if discovery.get("published") else "自动寻址暂不可用，请使用 IP")
     return StatusView(
+        discovery_text=discovery_text,
         service_text=service_text,
         host_text=host,
         port_text=port_text,

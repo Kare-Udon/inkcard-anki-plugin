@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import io
 import json
 import os
 import tempfile
@@ -20,11 +21,11 @@ from typing import Iterable, Mapping, Sequence, Tuple
 
 
 PACKAGE_ID = "inkcards_anki_bridge"
-HUMAN_VERSION = "0.2.0-preview.28"
+HUMAN_VERSION = "0.3.0"
 VERSION = HUMAN_VERSION
 ARCHIVE_FILENAME = f"InkCards-Anki-Bridge-{HUMAN_VERSION}.ankiaddon"
 MIN_POINT_VERSION = 260801
-MAX_POINT_VERSION = 260904
+MAX_POINT_VERSION = 261100
 DEFAULT_HOST = "127.0.0.1"
 # 与 AnkiConnect 常用的 8765 分离；用户仍可在 config.json 中显式配置端口。
 DEFAULT_PORT = 8766
@@ -43,7 +44,7 @@ ROOT_DIRECTORIES = frozenset({"inkcards_anki_bridge", "user_files", "vendor"})
 IGNORED_ROOT_DIRECTORIES = frozenset(
     {".git", "__pycache__", ".pytest_cache", "dist", "research", "tests", "tools"}
 )
-IGNORED_ROOT_FILES = frozenset({"README.md", "README.en.md", ".gitignore", ".gitattributes"})
+IGNORED_ROOT_FILES = frozenset({"AGENTS.md", "README.md", "README.en.md", ".gitignore", ".gitattributes"})
 BRIDGE_TOP_FILES = frozenset(
     {
         "__init__.py",
@@ -53,6 +54,7 @@ BRIDGE_TOP_FILES = frozenset(
         "plugin.py",
         "profile_identity.py",
         "runtime.py",
+        "sync_cache.py",
         "sync_policy.py",
     }
 )
@@ -205,7 +207,7 @@ def _validate_root_layout(root: Path) -> None:
 
 
 def _collect_vendor_files(root: Path, entries: list[Entry]) -> None:
-    """原生图像依赖按逐文件摘要白名单收录，未知路径与字节均拒绝。"""
+    """图像与局域网发现依赖按逐文件摘要白名单收录，未知路径与字节均拒绝。"""
     vendor = root / "vendor"
     manifest = _validate_json_file(vendor / "manifest.json", "vendor/manifest.json")
     if (manifest.get("name"), manifest.get("version"), manifest.get("platform")) != (
@@ -229,7 +231,8 @@ def _collect_vendor_files(root: Path, entries: list[Entry]) -> None:
                 continue
             _require_regular_file(path, relative)
             validate_archive_name(relative)
-            if not relative.startswith(("PIL/", "licenses/")):
+            if not (relative.startswith(("PIL/", "licenses/")) or
+                    relative.startswith("lan/") and relative.endswith(".py")):
                 _fail("unknown image dependency path: " + relative)
             if relative not in expected or hashlib.sha256(path.read_bytes()).hexdigest() != expected[relative]:
                 _fail("image dependency checksum mismatch: " + relative)
@@ -380,10 +383,52 @@ def _write_zip(entries: Iterable[Entry], output: Path) -> None:
             archive.writestr(info, path.read_bytes(), compresslevel=9)
 
 
-def write_package(root: Path, output: Path) -> list[str]:
-    """原子替换输出文件并返回包内成员名。"""
+WINDOWS_WHEEL_SHA256 = "1cca606cd25738df4ed873d5ad46bbdb3d83b5cbca291f6b4ff13a4df6b0bbe8"
 
+
+def _windows_entries(entries: list[Entry], wheel: Path, staging: Path) -> list[Entry]:
+    """复用已核验的通用代码，按固定摘要替换完整 Pillow 包及许可证。"""
+    raw = wheel.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != WINDOWS_WHEEL_SHA256:
+        _fail("Windows x64 Pillow wheel SHA-256 mismatch")
+    result = [
+        (path, name) for path, name in entries
+        if not name.startswith(("vendor/PIL/", "vendor/licenses/Pillow-", "vendor/manifest.json"))
+    ]
+    metadata = {
+        "pillow-12.3.0.dist-info/licenses/LICENSE": "licenses/Pillow-LICENSE.txt",
+        "pillow-12.3.0.dist-info/WHEEL": "licenses/Pillow-WHEEL.txt",
+    }
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        for name in archive.namelist():
+            relative = name if name.startswith("PIL/") else metadata.get(name)
+            if not relative or name.endswith("/"):
+                continue
+            target = staging / validate_archive_name(relative)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(archive.read(name))
+            result.append((target, "vendor/" + relative))
+    manifest = {
+        "name": "Pillow", "version": "12.3.0", "platform": "cp313-cp313-win_amd64",
+        "source": "PyPI sha256:" + WINDOWS_WHEEL_SHA256,
+        "files": {name[7:]: sha256(path) for path, name in result if name.startswith("vendor/")},
+    }
+    descriptor = staging / "manifest.json"
+    descriptor.write_bytes(json.dumps(manifest, sort_keys=True, indent=2).encode("utf-8"))
+    result.append((descriptor, "vendor/manifest.json"))
+    return sorted(validate_entries(result), key=lambda item: item[1])
+
+
+def write_package(root: Path, output: Path, *, windows_wheel: Path | None = None) -> list[str]:
+    """原子替换输出文件并返回包内成员名。"""
     entries = package_files(root)
+    if windows_wheel is None:
+        return _publish(entries, output)
+    with tempfile.TemporaryDirectory(prefix="inkcards-win-") as directory:
+        return _publish(_windows_entries(entries, windows_wheel, Path(directory)), output)
+
+
+def _publish(entries: list[Entry], output: Path) -> list[str]:
     destination = Path(output).resolve()
     if destination.suffix != ".ankiaddon":
         _fail("output must use the .ankiaddon suffix")
@@ -420,12 +465,16 @@ def main() -> int:
     parser.add_argument(
         "--output",
         type=Path,
-        default=source_root() / "dist" / ARCHIVE_FILENAME,
+        default=None,
     )
+    parser.add_argument("--windows-wheel", type=Path, help="官方 Pillow 12.3.0 CPython 3.13 Windows x64 wheel")
     args = parser.parse_args()
     root = args.root.resolve()
-    output = args.output.resolve()
-    entries = write_package(root, output)
+    filename = ARCHIVE_FILENAME
+    if args.windows_wheel:
+        filename = filename.replace(".ankiaddon", "-windows-x64.ankiaddon")
+    output = (args.output or root / "dist" / filename).resolve()
+    entries = write_package(root, output, windows_wheel=args.windows_wheel)
     print(f"package={output}")
     print(f"entries={len(entries)}")
     for entry in entries:

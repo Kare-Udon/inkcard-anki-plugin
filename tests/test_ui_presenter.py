@@ -333,6 +333,35 @@ class PresenterTests(unittest.TestCase):
         self.presenter.refresh_status()
         self.assertEqual(self.presenter.view().sync_overview.headline, "服务未启用")
 
+    def test_version_notice_preserves_sync_progress(self):
+        self.runtime.devices = [{"slot_id": "slot-a", "name": "X4", "status": "bound"}]
+        self.presenter.refresh_devices()
+        raw = self.runtime.raw_status
+        raw["sync"] = {"state": "active", "stage": "downloading"}
+        for kind, hint in [("unknown", "未上报版本"), ("old", "版本过旧"), (None, "")]:
+            raw["device_version_notice"] = kind
+            self.presenter.refresh_status()
+            view = self.presenter.view().sync_overview
+            self.assertEqual(view.headline, "正在同步")
+            self.assertIn(hint, view.detail)
+            self.assertEqual("0.2.98" in view.detail, bool(kind))
+
+    def test_on_demand_progress(self):
+        self.runtime.devices = [{"slot_id": "slot-a", "name": "X4", "status": "bound"}]
+        raw = self.runtime.raw_status
+        raw["sync"] = {"state": "completed", "stage": "committed"}
+        raw["preparation"] = {"state": "idle"}
+        self.presenter.refresh_devices()
+        self.presenter.refresh_status()
+        self.assertIn("等待设备", self.presenter.view().sync_overview.headline)
+        raw["preparation"] = {"state": "preparing", "stage": "exporting", "completed": 120,
+                              "total": 9578, "elapsed_seconds": 7, "reused_faces": 118}
+        self.presenter.refresh_status()
+        detail = self.presenter.view().sync_overview.detail
+        self.assertIn("120 / 9578", detail)
+        self.assertIn("已复用 118 张卡面", detail)
+        self.assertIn("7 秒", detail)
+
     def test_runtime_sync_states_and_capacity_errors_use_current_status_shape(self):
         self.runtime.devices = [
             {

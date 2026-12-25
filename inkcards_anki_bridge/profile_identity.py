@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Tuple, Union
 
 
+_WINDOWS = os.name == "nt"
 IDENTITY_SCHEMA = 1
 IDENTITY_FILENAME = "profile_identity.json"
 _IDENTITY_MODE = 0o600
@@ -75,6 +76,8 @@ def profile_namespace(profile_folder: Union[str, os.PathLike[str]]) -> str:
 def _mkdir_secure(path: Path) -> None:
     try:
         path.mkdir(parents=True, exist_ok=True, mode=_DIRECTORY_MODE)
+        if _WINDOWS:
+            return  # 文件和目录沿用 Anki 用户目录的访问控制列表。
         try:
             os.chmod(str(path), _DIRECTORY_MODE)
         except OSError:
@@ -104,7 +107,9 @@ def _read_identity(path: Path) -> str:
         raise ProfileIdentityError("identity_missing") from None
     except OSError:
         raise ProfileIdentityError("identity_unreadable") from None
-    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != _IDENTITY_MODE:
+    if not stat.S_ISREG(info.st_mode) or (
+        _WINDOWS and getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ) or (not _WINDOWS and stat.S_IMODE(info.st_mode) != _IDENTITY_MODE):
         raise ProfileIdentityError("identity_permissions")
     try:
         raw = path.read_bytes()
@@ -158,7 +163,8 @@ def _write_identity(path: Path, profile_id: str) -> None:
             prefix=".profile_identity.", suffix=".tmp", dir=str(path.parent)
         )
         temporary = Path(temporary_name)
-        os.fchmod(descriptor, _IDENTITY_MODE)
+        if not _WINDOWS:
+            os.fchmod(descriptor, _IDENTITY_MODE)
         with os.fdopen(descriptor, "wb") as handle:
             descriptor = -1
             handle.write(payload)
@@ -166,8 +172,9 @@ def _write_identity(path: Path, profile_id: str) -> None:
             os.fsync(handle.fileno())
         os.replace(str(temporary), str(path))
         temporary = None
-        _fsync_directory(path.parent)
-        os.chmod(str(path), _IDENTITY_MODE)
+        if not _WINDOWS:
+            _fsync_directory(path.parent)
+            os.chmod(str(path), _IDENTITY_MODE)
     except OSError:
         raise ProfileIdentityError("identity_write_failed") from None
     finally:

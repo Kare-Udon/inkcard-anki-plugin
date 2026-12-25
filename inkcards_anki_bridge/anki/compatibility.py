@@ -14,6 +14,7 @@ SUPPORTED_ANKI_BUILD = "39e4b0b4"
 COMPACT_ANKI_TARGETS = {
     "26.9.3": "29bb700b",
     "26.9.4": "c06370ff",
+    "26.11.0": "3bd44804",
 }
 SUPPORTED_ANKI_TARGETS = {
     SUPPORTED_ANKI_VERSION_CANONICAL: SUPPORTED_ANKI_BUILD,
@@ -33,7 +34,7 @@ READONLY_CAPABILITIES: Tuple[str, ...] = (
     "day_table_export",
 )
 
-_VERSION_RE = re.compile(r"^\s*(\d+)\.(\d+)\.(\d+)\s*$")
+_VERSION_RE = re.compile(r"^\s*(\d+)\.(\d+)(?:\.(\d+))?\s*$")
 
 
 class CompatibilityError(Exception):
@@ -53,7 +54,8 @@ def canonical_anki_version(value: str) -> str:
     match = _VERSION_RE.fullmatch(value)
     if match is None:
         raise CompatibilityError("invalid_anki_version", "Anki version is not numeric")
-    return ".".join(str(int(part)) for part in match.groups())
+    # Anki 26.11 的 buildinfo 省略了末尾的零。
+    return ".".join(str(int(part)) for part in match.groups(default="0"))
 
 
 @dataclass(frozen=True)

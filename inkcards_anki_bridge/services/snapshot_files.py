@@ -12,13 +12,17 @@ from collections import defaultdict
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..storage import ProfileStore, StorageValidationError
+from ..sync_cache import SyncCache
 from .snapshots import SnapshotError, SnapshotService
 
 
 MAX_RECORD_BYTES = 32768
 MAX_PACKAGE_BYTES = 98304
 MAX_PAGE_BYTES = 32768
-MAX_FILE_IDS = 512
+# 快照逻辑包与一次请求的容量分别受控。
+MAX_FILE_IDS = 8192
+MAX_INVENTORY_IDS = 896
+MAX_BATCH_BYTES = 2 * 1024 * 1024
 MAX_PACKAGE_RECORDS = 24576
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -123,6 +127,7 @@ class SnapshotFilesService:
             raise TypeError("store must be a ProfileStore")
         self.store = store
         self.require_prepared = False
+        self._encoded_records = {}
         self._clock = clock or _now_ms
 
     def _now(self) -> int:
@@ -475,40 +480,59 @@ class SnapshotFilesService:
         package_limit: int,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Tuple[str, int]], List[Tuple[str, int, int, str, str]]]:
         old = self._old_slots(scope_id, kind)
-        old_ids = {card_id for members in old.values() for card_id in members}
-        remaining_new = [card_id for card_id in records if card_id not in old_ids]
-        groups: List[List[Tuple[str, Mapping[str, Any]]]] = []
-        for slot_index in sorted(old):
-            entries = [(card_id, records[card_id]) for card_id in old[slot_index] if card_id in records]
-            groups.extend(self._chunk_group(entries, limit=package_limit))
-        # 新卡只进入最后的可用槽位，避免排序变化导致旧正文整批重打包。
-        header_bytes = len(b"ICPK1\n")
-        used = header_bytes + sum(len(self._frame(record)) for _, record in groups[-1]) if groups else header_bytes
-        for card_id in remaining_new:
-            entry = (card_id, records[card_id])
-            frame_bytes = len(self._frame(entry[1]))
-            if header_bytes + frame_bytes > package_limit:
+        # 仅缓存本 profile 最近的正文和调度记录。输入均来自 JSON 基本类型，
+        # 摘要包含类型、嵌套内容、位置等全部字段，不以修改时间判断命中。
+        disk = SyncCache(self.store.root, kind, self.store.profile_id)
+        previous = self._encoded_records.get(kind)
+        if previous is None:
+            previous = disk.load()
+        retained, used = {}, 0
+        groups = []
+        seen = set()
+
+        def append(card_id, start_slot=False):
+            nonlocal used, remaining
+            record = records[card_id]
+            key = hashlib.sha256(repr(record).encode()).digest()
+            hit = previous.get(card_id)
+            raw = hit[1] if hit and hit[0] == key else _json(record)
+            if len(raw) > MAX_RECORD_BYTES:
+                raise ArtifactError("artifact_record_too_large", status=413)
+            if used + len(raw) <= disk.MAX_BYTES and len(retained) < disk.MAX_ROWS:
+                retained[card_id] = (key, raw)
+                used += len(raw)
+            frame = str(len(raw)).encode("ascii") + b"\n" + raw + b"\n"
+            if len(frame) + 6 > package_limit:
                 raise ArtifactError("artifact_package_too_large", status=413)
-            if groups and used + frame_bytes <= package_limit and len(groups[-1]) < MAX_PACKAGE_RECORDS:
-                groups[-1].append(entry)
-                used += frame_bytes
-                continue
-            groups.append([entry])
-            used = header_bytes + frame_bytes
+            if start_slot or not groups or remaining < len(frame) or len(groups[-1]) >= MAX_PACKAGE_RECORDS:
+                groups.append([])
+                remaining = package_limit - 6
+            groups[-1].append((card_id, raw, frame))
+            remaining -= len(frame)
+            seen.add(card_id)
+
+        remaining = 0
+        for slot in sorted(old):
+            first = True
+            for card_id in old[slot]:
+                if card_id in records:
+                    append(card_id, first)
+                    first = False
+        for card_id in records:
+            if card_id not in seen:
+                append(card_id)
+        disk.save(retained)
+        self._encoded_records[kind] = retained
         descriptors: List[Dict[str, Any]] = []
         locations: Dict[str, Tuple[str, int]] = {}
         members: List[Tuple[str, int, int, str, str]] = []
         for slot_index, group in enumerate(groups):
-            chunks = self._chunk_group(group, limit=package_limit)
-            if len(chunks) != 1:
-                raise ArtifactError("artifact_slot_invalid")
-            chunk = chunks[0]
-            body = _package([record for _, record in chunk], limit=package_limit)
-            descriptor = _descriptor(kind, body, len(chunk))
+            body = b"ICPK1\n" + b"".join(frame for _, _, frame in group)
+            descriptor = _descriptor(kind, body, len(group))
             descriptors.append(dict(descriptor, _body=body))
-            for record_index, (card_id, record) in enumerate(chunk, 1):
+            for record_index, (card_id, raw, _) in enumerate(group, 1):
                 locations[card_id] = (descriptor["name"], record_index)
-                members.append((kind, slot_index, record_index, card_id, _json(record).decode("utf-8")))
+                members.append((kind, slot_index, record_index, card_id, raw.decode("utf-8")))
         return descriptors, locations, members
 
     @staticmethod
@@ -601,23 +625,19 @@ class SnapshotFilesService:
                 raise ArtifactError("artifact_snapshot_conflict", status=409)
             return existing
         try:
+            cards = []
             metadata, _ = SnapshotService._snapshot_metadata(
                 snapshot,
                 profile_id=self.store.profile_id,
                 scope_id=snapshot.scope_id,
                 snapshot_generation=snapshot.snapshot_generation,
                 applied_watermark=snapshot.applied_watermark,
+                cards_out=cards,
             )
-            payload = json.loads(snapshot.payload_json)
         except SnapshotError as error:
             raise ArtifactError(error.code, status=error.status, retryable=error.retryable) from None
         except (TypeError, ValueError, json.JSONDecodeError):
             raise ArtifactError("snapshot_corrupt", status=503, retryable=True) from None
-        if not isinstance(payload, dict) or not isinstance(payload.get("cards"), list):
-            raise ArtifactError("snapshot_corrupt", status=503, retryable=True)
-        cards = payload["cards"]
-        if any(not isinstance(card, Mapping) for card in cards):
-            raise ArtifactError("snapshot_corrupt", status=503, retryable=True)
         decks = metadata.get("decks")
         presets = metadata.get("presets")
         day = metadata.get("day_table")
@@ -677,6 +697,12 @@ class SnapshotFilesService:
                              for deck in decks]
         # 文件 manifest 的水位只出现在根层十进制字符串字段。
         metadata.pop("applied_watermark", None)
+        # 全量选卡 ID 仅用于电脑端核验；设备逐页读取卡片索引，不在根清单重复发送。
+        source_manifest = dict(metadata["manifest"])
+        scope = dict(source_manifest.get("scope", {}))
+        scope.pop("card_ids", None)
+        source_manifest["scope"] = scope
+        metadata["manifest"] = source_manifest
         metadata["catalog"] = catalog
         metadata["queue_index"] = 1
         if config is not None:
@@ -704,22 +730,11 @@ class SnapshotFilesService:
                 "schedule_file": schedule_file,
                 "schedule_record": schedule_record,
             })
-        index_groups: List[List[Mapping[str, Any]]] = []
-        group: List[Mapping[str, Any]] = []
-        for record in index_records:
-            candidate = group + [record]
-            try:
-                _package(candidate, limit=MAX_PAGE_BYTES)
-                group = candidate
-            except ArtifactError:
-                if not group:
-                    raise
-                index_groups.append(group)
-                group = [record]
-        if group:
-            index_groups.append(group)
+        # 使用相同的帧字节预算线性分组，避免每追加一条索引就重新编码整页。
         index_files: List[Dict[str, Any]] = []
-        for group in index_groups:
+        entries = [(str(record["card_id"]), record) for record in index_records]
+        for chunk in self._chunk_group(entries, limit=MAX_PAGE_BYTES):
+            group = [record for _, record in chunk]
             body = _package(group, limit=MAX_PAGE_BYTES)
             index_files.append(dict(_descriptor("index", body, len(group)),
                                     queue=_queue_summary(group, schedule_records), _body=body))
@@ -777,7 +792,7 @@ class SnapshotFilesService:
             "descriptor_pages": [item[1] for item in descriptor_pages],
         }
         root_raw = _json(root)
-        if len(root_raw) > MAX_PAGE_BYTES:
+        if len(root_raw) > 56 * 1024:
             raise ArtifactError("artifact_manifest_too_large", status=413)
         all_members = text_members + schedule_members
         self._persist_snapshot(
@@ -902,21 +917,34 @@ class SnapshotFilesService:
                     "INSERT INTO artifact_manifests(profile_id,snapshot_id,root_json,descriptor_page_count,created_at_ms) VALUES(?,?,?,?,?)",
                     (self.store.profile_id, snapshot.snapshot_id, root_json, len(descriptor_pages), now),
                 )
-                db.execute(
-                    "DELETE FROM artifact_slot_members WHERE profile_id=? AND scope_id=? AND kind IN ('text','schedule')",
-                    (self.store.profile_id, snapshot.scope_id),
+                # 先释放发生变化的位置，再写入新记录，避免交换槽位时触发唯一约束。
+                scope = (self.store.profile_id, snapshot.scope_id)
+                pending = {(kind, cid): (slot, idx, raw)
+                           for kind, slot, idx, cid, raw in slot_members}
+                removed = []
+                for kind, cid, slot, idx, raw in db.execute(
+                    "SELECT kind,card_id,slot_index,record_index,record_json FROM artifact_slot_members "
+                    "WHERE profile_id=? AND scope_id=?", scope
+                ):
+                    if pending.get((kind, cid)) == (slot, idx, raw):
+                        del pending[kind, cid]
+                    else:
+                        removed.append((*scope, kind, cid))
+                db.executemany(
+                    "DELETE FROM artifact_slot_members WHERE profile_id=? AND scope_id=? AND kind=? AND card_id=?",
+                    removed,
                 )
-                for kind, slot, record_index, card_id, record_json in slot_members:
-                    db.execute(
-                        "INSERT INTO artifact_slot_members(profile_id,scope_id,kind,slot_index,record_index,card_id,record_json) VALUES(?,?,?,?,?,?,?)",
-                        (self.store.profile_id, snapshot.scope_id, kind, slot, record_index, card_id, record_json),
-                    )
+                db.executemany(
+                    "INSERT INTO artifact_slot_members(profile_id,scope_id,kind,card_id,slot_index,record_index,record_json) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    ((*scope, kind, cid, *values) for (kind, cid), values in pending.items()),
+                )
         except StorageValidationError as error:
             raise self._fail_storage(error) from None
 
     @staticmethod
     def _ids(value: Any, *, name: str) -> List[str]:
-        if not isinstance(value, list) or len(value) > MAX_FILE_IDS:
+        if not isinstance(value, list) or len(value) > MAX_INVENTORY_IDS:
             raise ArtifactError("%s_invalid" % name)
         if any(not isinstance(item, str) or not _SHA256.fullmatch(item) for item in value):
             raise ArtifactError("%s_invalid" % name)
@@ -1115,29 +1143,46 @@ class SnapshotFilesService:
     def file(self, *, device_id: str, session_id: str, transfer_id: str, file_id: str) -> bytes:
         if not isinstance(file_id, str) or not _SHA256.fullmatch(file_id):
             raise ArtifactError("invalid_file_id")
+        return self.batch(device_id=device_id, session_id=session_id, transfer_id=transfer_id, file_ids=[file_id])
+
+    def batch(self, *, device_id: str, session_id: str, transfer_id: str,
+              file_ids: Any, inventory: bool = False) -> bytes:
+        # _ids 会排序。传输必须保留设备给出的顺序，偏移由已验证清单确定。
+        self._ids(file_ids, name="file_ids")
+        if not file_ids or (not inventory and len(file_ids) > 256):
+            raise ArtifactError("file_ids_invalid")
+        out = bytearray()
         with self.store._transaction() as db:
             transfer = self._transfer(db, device_id=device_id, session_id=session_id, transfer_id=transfer_id)
             self._check_transfer_snapshot(db, self.store.profile_id, transfer)
-            declared = db.execute(
-                "SELECT 1 FROM artifact_transfer_files WHERE profile_id=? AND transfer_id=? AND file_id=?",
-                (self.store.profile_id, transfer_id, file_id),
-            ).fetchone()
-            if declared is None:
-                raise ArtifactError("artifact_file_not_in_manifest", status=404)
-            row = db.execute(
-                "SELECT package,bytes,sha256 FROM artifact_files WHERE profile_id=? AND file_id=?",
-                (self.store.profile_id, file_id),
-            ).fetchone()
-            if row is None:
-                raise ArtifactError("artifact_file_missing", status=503, retryable=True)
-            body = bytes(row["package"])
-            if len(body) != int(row["bytes"]) or hashlib.sha256(body).hexdigest() != str(row["sha256"]):
-                raise ArtifactError("artifact_file_corrupt", status=503, retryable=True)
-            db.execute(
-                "UPDATE artifact_transfer_files SET served=1 WHERE profile_id=? AND transfer_id=? AND file_id=?",
-                (self.store.profile_id, transfer_id, file_id),
+            for identity in file_ids:
+                params = (self.store.profile_id, transfer_id, identity)
+                declared = db.execute(
+                    "SELECT 1 FROM artifact_transfer_files WHERE profile_id=? AND transfer_id=? AND file_id=?",
+                    params,
+                ).fetchone()
+                if declared is None:
+                    raise ArtifactError("artifact_file_not_in_manifest", status=404)
+                if inventory:
+                    continue
+                row = db.execute(
+                    "SELECT package,bytes,sha256 FROM artifact_files WHERE profile_id=? AND file_id=?",
+                    (self.store.profile_id, identity),
+                ).fetchone()
+                if row is None:
+                    raise ArtifactError("artifact_file_missing", status=503, retryable=True)
+                body = bytes(row["package"])
+                if len(out) + len(body) > MAX_BATCH_BYTES:
+                    raise ArtifactError("artifact_batch_too_large", status=413)
+                if len(body) != int(row["bytes"]) or row["sha256"] != identity or hashlib.sha256(body).hexdigest() != identity:
+                    raise ArtifactError("artifact_file_corrupt", status=503, retryable=True)
+                out.extend(body)
+            column = "known" if inventory else "served"
+            db.executemany(
+                f"UPDATE artifact_transfer_files SET {column}=1 WHERE profile_id=? AND transfer_id=? AND file_id=?",
+                [(self.store.profile_id, transfer_id, identity) for identity in file_ids],
             )
-            return body
+        return bytes(out)
 
     def commit(
         self,

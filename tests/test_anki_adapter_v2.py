@@ -162,6 +162,13 @@ class AdapterV2Tests(unittest.TestCase):
         self.assertIn("typed_due", patch.capabilities)
         self.assertFalse(check_anki_compatibility("26.09.4", "29bb700b").supported)
         self.assertFalse(check_anki_compatibility("26.09.4", None).supported)
+        for version in ("26.11", "26.11.0"):
+            result = check_anki_compatibility(version, "3bd44804")
+            self.assertTrue(result.supported)
+            self.assertEqual(result.version, "26.11.0")
+            self.assertFalse(check_anki_compatibility(version, "c06370ff").supported)
+        self.assertFalse(check_anki_compatibility("26.11.1", "3bd44804").supported)
+        self.assertFalse(check_anki_compatibility("26.11beta", "3bd44804").supported)
 
         self.assertFalse(check_anki_compatibility("26.08.2", SUPPORTED_ANKI_BUILD).supported)
         self.assertFalse(check_anki_compatibility("26.08.1", "unknown-build").supported)
@@ -427,3 +434,42 @@ class AdapterV2Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_incremental_faces_keep_live_schedule_and_invalidate_inputs():
+    import sqlite3
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    a, b = (FakeCard(i, 10, 0, i, card_type=0) for i in (1, 2))
+    a.question, b.question = Mock(wraps=a.question), Mock(wraps=b.question)
+    col = FakeCollection([a, b])
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        create table cards(id,nid,did,ord,odid,flags);
+        insert into cards values(1,1001,10,0,0,0),(2,1002,10,0,0,0);
+        create table notes(id,mid,flds,tags);
+        insert into notes values(1001,1,'one',''),(1002,1,'two','');
+        create table decks(id,name);
+        insert into decks values(10,'deck');
+        create table notetypes(id,name);
+        create table templates(ntid,ord,config);
+        create table fields(ntid,ord,name);
+        insert into templates values(1,0,'template');
+    """)
+    col.db = SimpleNamespace(all=lambda sql, *args: db.execute(sql, args).fetchall())
+    adapter = AdapterV2Tests().make_adapter(col)
+    def export():
+        return adapter.export_snapshot(card_ids=['1','2']).cards
+
+    export_initial_due = export()[0].due
+    a.due = 42
+    b._question = 'changed'
+    db.execute("update notes set flds='changed' where id=1002")
+    cards = export()
+    assert (a.question.call_count, b.question.call_count) == (1, 2)
+    assert cards[0].due != export_initial_due and cards[1].question == 'changed'
+    db.execute("update templates set config='new'")
+    export()
+    assert (a.question.call_count, b.question.call_count) == (2, 3)
+    db.close()

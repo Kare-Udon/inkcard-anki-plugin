@@ -495,6 +495,7 @@ class ContextAcceptanceTests(unittest.TestCase):
         self.assertIsNone(app.intent_id)
 
     def _production_job(self):
+        import threading
         from types import SimpleNamespace
 
         from inkcards_anki_bridge.plugin import _attach_compact_jobs
@@ -523,6 +524,7 @@ class ContextAcceptanceTests(unittest.TestCase):
         def refresh(generation):
             self.operation_context = OperationContext(self.profile_id, generation, self.runtime_epoch)
         runtime = SimpleNamespace(profile_id=self.profile_id, store=self.with_context,
+                                  ankiweb_sync_active=threading.Event(),
                                   snapshot_context=lambda: self.operation_context,
                                   refresh_committed_collection_generation=refresh,
                                   attach_compact_jobs=lambda manager: manager)
@@ -1149,6 +1151,8 @@ class ContextAcceptanceTests(unittest.TestCase):
             _verify_snapshot_card(self.collection, self.collection.get_card(card_id), wire_card, stored.application_context)
 
     def test_fallback_time_native_export_device_projection_commit(self):
+        import hashlib
+        import hmac
         import http.client
         import subprocess
         from urllib.parse import urlsplit
@@ -1186,7 +1190,7 @@ class ContextAcceptanceTests(unittest.TestCase):
         )
         server = DeviceServer(router)
         xtapp_root = Path(__file__).resolve().parents[2]
-        workspace_root = Path(__file__).resolve().parents[4]
+        workspace_root = xtapp_root
         engines = (
             Path("/opt/homebrew/bin/lua"),
             workspace_root
@@ -1203,7 +1207,7 @@ class ContextAcceptanceTests(unittest.TestCase):
                 self.with_context.open_session(device_id, session_id)
 
                 with subprocess.Popen(
-                    [str(engine), "tests/x4_last_review_time_fallback.lua"],
+                    [str(engine), "tests/support/x4_live_projection.lua"],
                     cwd=xtapp_root,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
@@ -1234,9 +1238,16 @@ class ContextAcceptanceTests(unittest.TestCase):
                     result_message = None
                     while line := process.stdout.readline():
                         message = json.loads(line)
-                        if message["kind"] == "request":
+                        if message["kind"] == "digest":
+                            data = bytes.fromhex(message["hex"])
+                            key = message.get("key")
+                            digest = (hmac.digest(bytes.fromhex(key), data, "sha256")
+                                      if key else hashlib.sha256(data).digest())
+                            send({"hex": digest.hex()})
+                        elif message["kind"] == "request":
                             spec = message["spec"]
                             parsed = urlsplit(spec["url"])
+                            self.assertEqual((parsed.hostname, parsed.port), (server.host, server.port))
                             connection = http.client.HTTPConnection(
                                 parsed.hostname, parsed.port, timeout=5
                             )

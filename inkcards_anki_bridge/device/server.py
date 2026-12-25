@@ -413,8 +413,13 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             self._x4_stage = "request_dispatch"
+            headers = dict(self.headers.items())
+            if self.path == "/v2/discover":
+                # 只能签署实际接收请求的本地端点，不能相信客户端提供的 Host。
+                host, port = self.connection.getsockname()[:2]
+                headers["X-InkCards-Local"] = f"{host}:{port}"
             response: RouteResponse = self._x4_server.router.dispatch(
-                method, self.path, dict(self.headers.items()), body
+                method, self.path, headers, body
             )
         except (OSError, socket.timeout):
             self._error(408, "request_timeout")

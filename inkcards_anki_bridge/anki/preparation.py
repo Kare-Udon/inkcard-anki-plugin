@@ -19,6 +19,9 @@ from .operations import OperationState
 from .snapshot_jobs import SnapshotCaptureDeferred, SnapshotJobState
 
 PREPARED_SCHEMA = "inkcards-prepared-v3"
+IDLE_SCAN_SECONDS = 300
+EDIT_DELAY_SECONDS = 5
+RETRY_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -99,6 +102,8 @@ class PreparedSync:
         self._on_demand = on_demand
         self._requested = False
         self._validated_at = None
+        self._started_at = None
+        self._waiting_host = False
         self._host_available = host_available
         try:
             saved = json.loads(self.path.read_text())
@@ -118,6 +123,7 @@ class PreparedSync:
         with self._lock:
             base = self._fast_bases.get(snapshot_id)
             source = self._source
+            revision = self._revision
             if (
                 self._closed
                 or self._source_recheck
@@ -133,13 +139,17 @@ class PreparedSync:
         ):
             return False
         try:
-            if base.get("media") != media_signature(source.media_dir):
+            media = media_signature(source.media_dir)
+            if media != source.media:
+                self.recheck_source()
+                return False
+            if base.get("media") != media:
                 return False
             skip = self.runtime.store.snapshot_has_only_own_reviews(
                 device_id, session_id, snapshot_id, self.runtime.default_sync_scope_id()
             )
             with self._lock:
-                return skip and not self._closed and not self._source_recheck
+                return skip and revision == self._revision and not self._closed and not self._source_recheck
         except (OSError, RuntimeError, StorageError):
             return False
 
@@ -152,12 +162,35 @@ class PreparedSync:
                 "day_cutoff": source.day_cutoff,
             }
 
-    def invalidate(self):
+    def _validated(self):
+        # 已就绪后低频检查外部媒体变化。编辑、评分和 AnkiWeb 回调会提前唤醒。
+        self._source_recheck = False
+        self._requested = False
+        self._validated_at = self.clock()
+        self._started_at = None
+        self._next_scan = self._validated_at + IDLE_SCAN_SECONDS
+
+        self._pool.submit(self._cleanup, self._ready["snapshot_id"])
+
+    def _cleanup(self, snapshot_id):
+        try:
+            with self._lock:
+                if self._closed or not self._ready or self._ready["snapshot_id"] != snapshot_id:
+                    return
+            store = self.runtime.store
+            store.prune_snapshots(snapshot_id)
+            store.compact_if_needed()
+        except Exception as error:  # 清理失败不影响已发布版本，下次复查时重试。
+            self.runtime.logging_core.log_exception(
+                "preparation", "cleanup_failed", error, stage="preparation"
+            )
+
+    def invalidate(self, *, debounce=False):
         with self._lock:
             self._revision += 1
             self._ready = None
             self._error = None
-            self._next_scan = 0
+            self._next_scan = self.clock() + EDIT_DELAY_SECONDS if debounce and not self._requested else 0
 
     def recheck_source(self):
         with self._lock:
@@ -168,19 +201,31 @@ class PreparedSync:
 
     def status(self):
         with self._lock:
-            return {
-                "state": "failed"
-                if self._error
-                else "ready"
-                if self._ready
-                else "preparing",
-                "stage": "packing"
-                if self._packing
-                else "exporting"
-                if self._job
-                else "scanning",
-                "error_code": self._error,
-            }
+            if self._error:
+                return {"state": "failed", "stage": "failed", "error_code": self._error}
+            if self._ready and not self._requested and not self._source_recheck:
+                return {"state": "ready", "stage": "ready"}
+            if self._on_demand and not self._requested:
+                return {"state": "idle", "stage": "idle"}
+            stage = "waiting_host" if self._waiting_host else "scanning"
+            progress = {}
+            if self._packing:
+                stage = "packing"
+            elif self._job:
+                stage = "exporting"
+                counts = getattr(self._job, "card_progress", None)
+                if counts:
+                    completed, total = counts
+                    if completed == total:
+                        stage = "publishing"
+                    else:
+                        progress.update(completed=completed, total=total)
+                        reused = getattr(self._job, "reused_faces", None)
+                        if isinstance(reused, int) and 0 <= reused <= completed:
+                            progress["reused_faces"] = reused
+            if self._started_at is not None:
+                progress["elapsed_seconds"] = max(0, int(self.clock() - self._started_at))
+            return {"state": "preparing", "stage": stage, **progress}
 
     def tick(self):
         """Qt timer 只调度，不读文件/collection，不等待后台作业。"""
@@ -217,18 +262,20 @@ class PreparedSync:
                     self._error = (
                         getattr(job.error, "code", None) or "snapshot_refresh_failed"
                     )
-                    self._next_scan = self.clock() + 5
+                    self._next_scan = self.clock() + (5 if self._on_demand else RETRY_SECONDS)
             return
         with self._lock:
-            if (
-                (self._on_demand and not self._requested)
-                or not self._host_available()
-                or self._scan_busy
-                or self.clock() < self._next_scan
-            ):
+            if (self._on_demand and not self._requested) or self._scan_busy:
+                return
+            # 只在 Qt 线程检查宿主；HTTP 线程仅读取缓存状态。
+            self._waiting_host = not self._host_available()
+            if self._ready and self._source and time.time() >= self._source.day_cutoff:
+                self._next_scan = 0
+            if self._waiting_host or self.clock() < self._next_scan:
                 return
             self._scan_busy = True
-            self._next_scan = self.clock() + 3
+            if self._started_at is None:
+                self._started_at = self.clock()
             source_revision = self._source_revision
         # 上次发布已结束，以下短操作不与发布的大锁竞争。
         try:
@@ -250,8 +297,15 @@ class PreparedSync:
         return source_signature(collection, excluded)
 
     def _scanned(self, result, excluded, source_revision):
+        # 恢复旧快照及提交导出作业期间仍然占用本次扫描，避免定时器重复调度。
+        try:
+            self._accept_scan(result, excluded, source_revision)
+        finally:
+            with self._lock:
+                self._scan_busy = False
+
+    def _accept_scan(self, result, excluded, source_revision):
         with self._lock:
-            self._scan_busy = False
             if self._closed:
                 return
             if source_revision != self._source_revision:
@@ -267,7 +321,6 @@ class PreparedSync:
                 # 评分写回可能推进版本。旧结果已丢弃，下次 tick 重新扫描。
                 self._ready = None
                 self._error = None
-                self._next_scan = 0
                 return
         if result.state is not OperationState.COMPLETED:
             self._failed(result.error or RuntimeError("source scan failed"))
@@ -286,9 +339,7 @@ class PreparedSync:
                     self._scope,
                 ):
                     self._source = source
-                    self._source_recheck = False
-                    self._requested = False
-                    self._validated_at = self.clock()
+                    self._validated()
                     return
                 recheck = self._source_recheck
                 prior_signature = self._signature or (self._saved or {}).get(
@@ -321,9 +372,7 @@ class PreparedSync:
                         self._error = None
                         self._source = source
                         if source_revision == self._source_revision:
-                            self._source_recheck = False
-                            self._requested = False
-                            self._validated_at = self.clock()
+                            self._validated()
                         self._remember_fast_base(
                             self._fast_bases, snapshot.snapshot_id, source
                         )
@@ -336,6 +385,8 @@ class PreparedSync:
             ):
                 generation = self.runtime.note_external_collection_change()
             with self._lock:
+                if self._closed or source_revision != self._source_revision:
+                    return
                 self._signature, self._generation, self._scope = (
                     signature,
                     generation,
@@ -344,8 +395,7 @@ class PreparedSync:
                 self._ready = None
                 self._error = None
                 self._source = source
-                if source_revision == self._source_revision:
-                    self._source_recheck = False
+                self._source_recheck = False
                 job_revision = self._revision
             watermark = self._watermark()
             job = self.runtime.snapshot_jobs.request_snapshot(
@@ -419,8 +469,7 @@ class PreparedSync:
                     self._fast_bases = bases
                     self._ready = saved
                     self._error = None
-                    self._requested = False
-                    self._validated_at = self.clock()
+                    self._validated()
         except Exception as error:  # noqa: BLE001 - 后台边界将所有失败记入状态与日志。
             self._failed(error)
         finally:
@@ -433,7 +482,7 @@ class PreparedSync:
             self._scan_busy = False
             self._ready = None
             self._error = getattr(error, "code", None) or "snapshot_prepare_failed"
-            self._next_scan = self.clock() + 5
+            self._next_scan = self.clock() + (5 if self._on_demand else RETRY_SECONDS)
         self.runtime.logging_core.log_exception(
             "preparation", "failed", error, stage="preparation"
         )
@@ -469,11 +518,16 @@ class PreparedSync:
         if scope_id != self.runtime.default_sync_scope_id():
             raise SnapshotError("snapshot_refresh_scope_changed", status=409)
         with self._lock:
-            if self._on_demand and not self._requested and (
+            # 已准备的快照可直接领取。较旧的快照先轻量复核，避免发送外部替换前的图片。
+            if not self._requested and (
                 self._ready is None or self._source_recheck or self._validated_at is None
-                or now - self._validated_at >= 3
+                or now - self._validated_at >= IDLE_SCAN_SECONDS
+                or (self._source and time.time() >= self._source.day_cutoff)
             ):
                 self._requested = True
+                if self._started_at is None:
+                    self._started_at = now
+                self._waiting_host = False
                 self._next_scan = 0
             ready = self._ready if not self._source_recheck and not self._requested else None
             error = self._error
@@ -490,6 +544,16 @@ class PreparedSync:
             and ready["generation"] == self.runtime.collection_generation
             and ready["watermark"] >= (gate.applied_watermark or 0)
         ):
+            # 重启或 AnkiWeb 同步后，首次 status 可能尚未验证来源。
+            # 此处已经重新扫描，仍须核对本次会话、媒体和换日边界。
+            if base_snapshot_id == ready["snapshot_id"] and self.can_skip_pull(
+                device_id, session_id, base_snapshot_id
+            ):
+                common["pull_required"] = False
+            with self._lock:
+                if self._source_recheck or self._ready is not ready:
+                    common.pop("pull_required", None)
+                    return 202, {**common, "state": "pending", "preparation": "scanning"}
             return 200, {
                 **common,
                 "state": "ready",
@@ -497,10 +561,12 @@ class PreparedSync:
                 "snapshot_id": ready["snapshot_id"],
                 "snapshot_generation": ready["generation"],
             }
+        progress = self.status()
         return 202, {
             **common,
             "state": "pending",
-            "preparation": self.status()["stage"],
+            "preparation": progress["stage"],
+            **{k: progress[k] for k in ("elapsed_seconds", "completed", "total", "reused_faces") if k in progress},
         }
 
     def close(self):

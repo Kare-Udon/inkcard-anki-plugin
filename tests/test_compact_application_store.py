@@ -14,7 +14,7 @@ from unittest import mock
 
 from inkcards_anki_bridge.domain.sync_gate import ImmutableReviewEvent
 from inkcards_anki_bridge.storage import BusyStorageError, CommitUnknownError, ProfileMismatchError, ProfileStore, ReceiptRegressionError, SchemaError, SequenceError, UnknownApplyError, UnsupportedSchemaError
-from inkcards_anki_bridge.storage import migrations
+from inkcards_anki_bridge.storage import StorageValidationError, migrations
 from inkcards_anki_bridge.services.snapshots import SnapshotService
 from inkcards_anki_bridge.device.auth import DeviceAuthenticator
 from inkcards_anki_bridge.device.routes import DeviceRouter
@@ -156,6 +156,31 @@ class CompactApplicationStoreTests(unittest.TestCase):
             "device-a", "session-a", self.snapshot_id, 1,
             rows or [[1, 3, 1_700_000_000_000, 120]], now_ms=100,
         )
+
+    def test_snapshot_cleanup_keeps_pending_and_replays_applied_receipt(self):
+        self.receive()
+        for i in (1, 2):
+            latest = SnapshotService(self.store).publish({
+                "snapshot_schema": "candidate.v1", "manifest": {}, "decks": [],
+                "presets": [], "day_table": {}, "complete": True, "unsupported": [],
+                "cards": [{"card_id": str(i)}],
+            }, scope_id="all", generation=0).snapshot_id
+        self.assertEqual(self.store.prune_snapshots(latest), 0)
+        self.apply()
+        self.assertEqual(self.store.prune_snapshots(latest), 1)
+        with self.assertRaises(StorageValidationError) as missing:
+            self.store.get_snapshot(self.snapshot_id)
+        self.assertEqual(missing.exception.code, "snapshot_not_found")
+        with self.assertRaises(StorageValidationError) as rejected:
+            self.store.receive_compact_batch(
+                "device-a", "session-a", self.snapshot_id, 2, [[1, 3, 1_700_000_000_000, 120]]
+            )
+        self.assertEqual(rejected.exception.code, "snapshot_not_found")
+        receipts, conflict = self.store.receive_compact_batch(
+            "device-a", "session-a", self.snapshot_id, 1, [[1, 3, 1_700_000_000_000, 120]])
+        self.assertFalse(conflict)
+        self.assertEqual(receipts[0].status, "received")
+        self.assertTrue(self.store.pull_gate("device-a", "session-a").allowed)
 
     def test_compact_retransmit_keeps_received_ack_and_application_state(self) -> None:
         self.receive()

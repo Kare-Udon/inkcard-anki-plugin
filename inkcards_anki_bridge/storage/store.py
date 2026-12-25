@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import time
@@ -779,6 +780,8 @@ class ProfileStore(DeviceManagementStore):
 
     @staticmethod
     def _snapshot_record(row: sqlite3.Row) -> SnapshotRecord:
+        if not row["payload_json"]:
+            raise StorageValidationError("snapshot expired", "snapshot_not_found")
         raw_context = (
             row["application_context_json"]
             if "application_context_json" in row.keys()
@@ -1069,7 +1072,7 @@ class ProfileStore(DeviceManagementStore):
                 ).fetchone()
             else:
                 row = db.execute(
-                    "SELECT * FROM snapshots WHERE profile_id=? AND snapshot_id=? AND scope_id=?",
+                    "SELECT * FROM snapshots WHERE profile_id=? AND snapshot_id=? AND scope_id=? AND manifest_json<>''",
                     (self._profile_id, snapshot_id, scope_id),
                 ).fetchone()
             if row is None:
@@ -1130,6 +1133,100 @@ class ProfileStore(DeviceManagementStore):
 
         return self._read(read)
 
+    def prune_snapshots(self, current_id: str) -> int:
+        """保留最新两版、设备基线和未完成操作。评分回执只需保留快照标识。"""
+        profile = self._profile_id
+        removed = 0
+        with self._transaction() as db:
+            versions = [r[0] for r in db.execute(
+                "SELECT snapshot_id FROM snapshots WHERE profile_id=? AND manifest_json<>'' "
+                "ORDER BY created_at_ms DESC,rowid DESC", (profile,)
+            )]
+            if len(versions) <= 2 or versions[0] != current_id:
+                return 0
+            protected = {r[0] for r in db.execute(
+                "SELECT snapshot_id FROM permits WHERE profile_id=? AND status='issued' AND expires_at_ms>?",
+                (profile, _now_ms()),
+            )}
+            sessions = db.execute(
+                "SELECT device_id,session_id FROM sessions JOIN devices USING(profile_id,device_id) "
+                "WHERE profile_id=? AND closed_at_ms IS NULL AND revoked_at_ms IS NULL", (profile,)
+            )
+            for device, session in sessions:
+                key = (profile, device, session)
+                # 新提交成功前仍可能续传，提交后旧的未完成传输才可回收。
+                for sid, status in db.execute(
+                    "SELECT t.snapshot_id,t.status FROM artifact_transfers t JOIN profile_meta p USING(profile_id) "
+                    "WHERE t.profile_id=? AND t.device_id=? AND t.session_id=? "
+                    "AND (t.status='committed' OR t.generation=p.collection_generation) "
+                    "ORDER BY t.updated_at_ms DESC,t.transfer_id DESC", key
+                ):
+                    protected.add(sid)
+                    if status == "committed":
+                        break
+                protected.update(r[0] for r in db.execute(
+                    "SELECT snapshot_id FROM permits WHERE profile_id=? AND device_id=? "
+                    "AND session_id=? AND status='used' ORDER BY used_at_ms DESC,rowid DESC LIMIT 1", key
+                ))
+            for sid in versions[2:]:
+                restore = self.root / "legacy_restore" / (hashlib.sha256(sid.encode()).hexdigest() + ".json")
+                if sid in protected or restore.exists():
+                    continue
+                key = (profile, sid)
+                events = db.execute(
+                    "SELECT a.* FROM compact_events e LEFT JOIN compact_applications a "
+                    "USING(profile_id,device_id,session_id,sequence) WHERE e.profile_id=? AND e.snapshot_id=?",
+                    key,
+                )
+                referenced = False
+                for app in events:
+                    referenced = True
+                    if app["status"] != "applied" or app["recovery_required"] or not app["receipt_hash"]:
+                        break
+                    self._require_valid_compact_terminal_receipt(db, app)
+                else:
+                    if referenced:
+                        for table in ("permits", "snapshot_pages", "artifact_manifests",
+                                      "artifact_descriptor_pages", "artifact_snapshot_files", "artifact_transfers"):
+                            db.execute(f"DELETE FROM {table} WHERE profile_id=? AND snapshot_id=?", key)
+                        db.execute(
+                            "UPDATE snapshots SET payload_json='',manifest_json='',application_context_json=NULL,"
+                            "payload_bytes=0,page_count=0,peak_bytes_estimate=0 WHERE profile_id=? AND snapshot_id=?",
+                            key,
+                        )
+                    else:
+                        db.execute("DELETE FROM snapshots WHERE profile_id=? AND snapshot_id=?", key)
+                    removed += 1
+            if removed:
+                db.execute(
+                    "DELETE FROM artifact_files WHERE profile_id=? AND file_id NOT IN "
+                    "(SELECT file_id FROM artifact_snapshot_files WHERE profile_id=?)", (profile, profile)
+                )
+                db.execute(
+                    "DELETE FROM artifact_slot_members WHERE profile_id=? AND scope_id NOT IN "
+                    "(SELECT scope_id FROM snapshots WHERE profile_id=? AND manifest_json<>'')", (profile, profile)
+                )
+        return removed
+
+    def compact_if_needed(self, *, min_free_bytes: int = 64 * 1024 * 1024) -> bool:
+        """小块空闲页留给后续写入，只有大量闲置且临时空间充裕时才整理数据库。"""
+        db = self._connect()
+        try:
+            page_size = db.execute("PRAGMA page_size").fetchone()[0]
+            unused = db.execute("PRAGMA freelist_count").fetchone()[0] * page_size
+            size = db.execute("PRAGMA page_count").fetchone()[0] * page_size
+            if unused < min_free_bytes or unused * 2 < size:
+                return False
+            if shutil.disk_usage(self.root).free < size * 2:
+                return False
+            db.execute("PRAGMA busy_timeout=0")
+            db.execute("VACUUM")
+            return True
+        except sqlite3.Error as error:
+            raise _translate_sqlite_error(error) from error
+        finally:
+            db.close()
+
     def active_artifact_bases(self) -> set[str]:
         """保留每个活动会话最近提交的基线，即使电脑后台已准备多轮快照。"""
         def read(db: sqlite3.Connection) -> set[str]:
@@ -1157,7 +1254,7 @@ class ProfileStore(DeviceManagementStore):
 
         def read(db: sqlite3.Connection) -> SnapshotRecord:
             row = db.execute(
-                "SELECT * FROM snapshots WHERE profile_id=? AND scope_id=? "
+                "SELECT * FROM snapshots WHERE profile_id=? AND scope_id=? AND manifest_json<>'' "
                 "ORDER BY snapshot_generation DESC,created_at_ms DESC,snapshot_id DESC LIMIT 1",
                 (self._profile_id, scope_id),
             ).fetchone()
@@ -1173,7 +1270,7 @@ class ProfileStore(DeviceManagementStore):
         def read(db: sqlite3.Connection) -> Optional[str]:
             row = db.execute(
                 "SELECT s.scope_id FROM snapshots s JOIN profile_meta p ON p.profile_id=s.profile_id "
-                "WHERE s.profile_id=? AND s.snapshot_generation=p.collection_generation "
+                "WHERE s.profile_id=? AND s.manifest_json<>'' AND s.snapshot_generation=p.collection_generation "
                 "ORDER BY s.created_at_ms DESC,s.snapshot_id DESC LIMIT 1",
                 (self._profile_id,),
             ).fetchone()
@@ -1237,7 +1334,7 @@ class ProfileStore(DeviceManagementStore):
         with self._transaction() as db:
             self._require_session(db, device_id, session_id)
             snapshot = db.execute(
-                "SELECT * FROM snapshots WHERE profile_id=? AND snapshot_id=? AND scope_id=?",
+                "SELECT * FROM snapshots WHERE profile_id=? AND snapshot_id=? AND scope_id=? AND manifest_json<>''",
                 (self._profile_id, snapshot_id, scope_id),
             ).fetchone()
             if snapshot is None:
@@ -1927,7 +2024,7 @@ class ProfileStore(DeviceManagementStore):
             ):
                 raise StorageValidationError("permit context mismatch", "permit_invalid")
             snapshot = db.execute(
-                "SELECT checksum,page_count FROM snapshots WHERE profile_id=? AND snapshot_id=? AND scope_id=?",
+                "SELECT checksum,page_count FROM snapshots WHERE profile_id=? AND snapshot_id=? AND scope_id=? AND manifest_json<>''",
                 (self._profile_id, snapshot_id, scope_id),
             ).fetchone()
             if snapshot is None or str(snapshot["checksum"]) != snapshot_checksum:
@@ -2007,6 +2104,17 @@ class ProfileStore(DeviceManagementStore):
                 created = now
                 last_seen = now
         return DeviceRecord(self._profile_id, device_id, created, last_seen, None)
+
+    def discovery_proof(self, device_id: str, nonce: str, endpoint: str) -> Optional[str]:
+        """只读验证旧配对，不推进会话、水位或最近连接时间。"""
+        row = self._read(lambda db: db.execute(
+            "SELECT token_hash FROM devices WHERE profile_id=? AND device_id=? AND revoked_at_ms IS NULL",
+            (self._profile_id, device_id),
+        ).fetchone())
+        if row is None:
+            return None
+        message = f"inkcards-discovery-v1|{self._profile_id}|{device_id}|{nonce}|{endpoint}"
+        return hmac.digest(bytes.fromhex(row[0]), message.encode(), "sha256").hex()
 
     def verify_device_token(
         self, device_id: str, token: Union[str, bytes, bytearray]
@@ -2153,17 +2261,28 @@ class ProfileStore(DeviceManagementStore):
             ).fetchone()
             if snapshot is None:
                 raise StorageValidationError("snapshot not found", "snapshot_not_found")
-            try:
-                cards = json.loads(str(snapshot["payload_json"]))["cards"]
-                if not isinstance(cards, list):
-                    raise ValueError
-                card_ids = [card["card_id"] for card in cards]
-                if not all(isinstance(card_id, str) and card_id for card_id in card_ids):
-                    raise ValueError
-            except (TypeError, ValueError, KeyError, IndexError):
-                raise StorageValidationError("snapshot card map invalid", "snapshot_invalid") from None
-            if any(index > len(card_ids) for index, _, _, _ in normalized):
-                raise StorageValidationError("card index outside snapshot", "card_index_invalid")
+            replay = None
+            if not snapshot["payload_json"]:
+                # 归档后只接受已经持久化的序号，下面仍逐条比对完整事件摘要。
+                replay = [r[0] for r in db.execute(
+                    "SELECT card_id FROM compact_events WHERE profile_id=? AND device_id=? AND session_id=? "
+                    "AND snapshot_id=? AND sequence>=? AND sequence<? ORDER BY sequence",
+                    (self._profile_id, device_id, session_id, snapshot_id, base_sequence, base_sequence + len(normalized)),
+                )]
+                if len(replay) != len(normalized):
+                    raise StorageValidationError("snapshot expired", "snapshot_not_found")
+            else:
+                try:
+                    cards = json.loads(str(snapshot["payload_json"]))["cards"]
+                    if not isinstance(cards, list):
+                        raise ValueError
+                    card_ids = [card["card_id"] for card in cards]
+                    if not all(isinstance(card_id, str) and card_id for card_id in card_ids):
+                        raise ValueError
+                except (TypeError, ValueError, KeyError, IndexError):
+                    raise StorageValidationError("snapshot card map invalid", "snapshot_invalid") from None
+                if any(index > len(card_ids) for index, _, _, _ in normalized):
+                    raise StorageValidationError("card index outside snapshot", "card_index_invalid")
             high = db.execute(
                 "SELECT COALESCE(MAX(sequence),0) FROM compact_events "
                 "WHERE profile_id=? AND device_id=? AND session_id=?",
@@ -2174,7 +2293,7 @@ class ProfileStore(DeviceManagementStore):
             for offset, (index, rating, answered, duration) in enumerate(normalized):
                 sequence = base_sequence + offset
                 event_id = "%s:%d" % (session_id, sequence)
-                card_id = card_ids[index - 1]
+                card_id = replay[offset] if replay is not None else card_ids[index - 1]
                 payload = [snapshot_id, card_id, index, rating, answered, duration]
                 encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
                 digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()

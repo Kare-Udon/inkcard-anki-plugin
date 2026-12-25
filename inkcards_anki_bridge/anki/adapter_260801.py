@@ -23,6 +23,7 @@ from typing import (
 )
 
 from ..adapter import AnkiAdapterError
+from ..sync_cache import SyncCache
 from .application_context import (
     capture_collection_context,
     capture_last_review_time_source,
@@ -34,6 +35,7 @@ from .compatibility import (
     CompatibilityError,
     require_anki_compatibility,
 )
+from .face_cache import FaceCache
 from .day_calendar import local_day_boundaries
 from .models import (
     CardSnapshot,
@@ -70,7 +72,7 @@ _QUEUE_NAMES = {
 }
 _TYPE_NAMES = {0: "new", 1: "learning", 2: "review", 3: "relearning"}
 _MEDIA_TAGS = {"img", "audio", "video", "source", "object", "embed"}
-DEFAULT_MAX_SCOPE_CARD_IDS = 32768
+DEFAULT_MAX_SCOPE_CARD_IDS = 100_000
 DEFAULT_MAX_SOURCE_SCAN_CARD_IDS = 262144
 DEFAULT_EXPORT_BATCH_SIZE = 128
 DEFAULT_MAX_DECK_CATALOG_SIZE = 4096
@@ -458,13 +460,16 @@ class Anki260801Adapter:
         runtime_epoch_provider: Optional[Callable[[], Any]] = None,
         *,
         profile_principal: Optional[str] = None,
+        cache_root=None,
     ) -> None:
+        self._faces = None
         self._collection_provider = collection_provider
         self._profile_provider = profile_provider
         selected_identity = profile_identity if profile_identity is not None else profile_principal
         if selected_identity is None:
             raise AnkiAdapterError("profile_not_ready", "profile_identity is required", status=422, retryable=False)
         self._profile_identity = str(selected_identity)
+        self._disk_faces = SyncCache(cache_root, "face", (self._profile_identity, anki_version, anki_build))
         self._generation_provider = generation_provider
         self._runtime_epoch_provider = runtime_epoch_provider
         try:
@@ -1111,8 +1116,7 @@ class Anki260801Adapter:
             unsupported=tuple(unsupported),
         )
 
-    def _card_snapshot(self, card: Any, collection: Any) -> Tuple[Optional[CardSnapshot], Tuple[str, ...]]:
-        card_id = _safe_id(_first(card, "id", "card_id"))
+    def _render_face(self, card, collection, cache, card_id, key):
         question_raw = _rendered(card, "question")
         answer_raw = _rendered(card, "answer")
         if question_raw is None or answer_raw is None:
@@ -1181,6 +1185,19 @@ class Anki260801Adapter:
         if not answer:
             return None, (SkipReason.EMPTY_ANSWER.value,)
 
+        face = (question, answer, question_blocks, answer_blocks, media_assets)
+        if cache is not None:
+            cache.put(card_id, key, (question_raw, answer_raw), face)
+        return face, ()
+
+    def _card_snapshot(self, card, collection, cache=None, key=None):
+        card_id = _safe_id(_first(card, "id", "card_id"))
+        face = cache.get(card_id, key) if cache is not None else None
+        if face is None:
+            face, reasons = self._render_face(card, collection, cache, card_id, key)
+            if face is None:
+                return None, reasons
+        question, answer, question_blocks, answer_blocks, media_assets = face
         queue = _queue_code(card)
         due, due_unsupported = _due(card, queue)
         memory, memory_unsupported = _memory_state(card, collection)
@@ -1240,6 +1257,8 @@ class Anki260801Adapter:
         max_card_ids: int = DEFAULT_MAX_SCOPE_CARD_IDS,
         batch_size: int = DEFAULT_EXPORT_BATCH_SIZE,
         cancel_check: Optional[Callable[[], None]] = None,
+        progress: Optional[Callable[[int, int], None]] = None,
+        reuse_progress: Optional[Callable[[int], None]] = None,
     ) -> TypedSnapshot:
         """在官方 QueryOp 提供的 collection 上执行一次有界只读导出。
 
@@ -1307,12 +1326,21 @@ class Anki260801Adapter:
         cards: List[CardSnapshot] = []
         skipped: List[SkipRecord] = []
         raw_cards: List[Any] = []
+        if self._faces is None:
+            self._faces = self._disk_faces.load()
+        cache = FaceCache(collection, self._faces)
         # The hard scope cap plus fixed batches bound the amount of work in a
         # QueryOp. No partial list is published if cancellation/failure occurs.
         for offset in range(0, len(selected_ids), batch_size):
             if cancel_check is not None:
                 cancel_check()
-            for card_id in selected_ids[offset : offset + batch_size]:
+            batch = selected_ids[offset : offset + batch_size]
+            keys = cache.keys(batch)
+            for index, card_id in enumerate(batch, offset):
+                if progress is not None:
+                    progress(index, len(selected_ids))
+                if reuse_progress is not None:
+                    reuse_progress(cache.hits)
                 if cancel_check is not None:
                     cancel_check()
                 try:
@@ -1325,13 +1353,17 @@ class Anki260801Adapter:
                 if selected_decks is not None and actual_deck not in selected_decks:
                     skipped.append(SkipRecord(card_id, SkipReason.DECK_FILTERED))
                     continue
-                snapshot, reasons = self._card_snapshot(collection=collection, card=card)
+                snapshot, reasons = self._card_snapshot(card, collection, cache, keys.get(card_id))
                 if snapshot is None:
                     reason = SkipReason(reasons[0]) if reasons and reasons[0] in SkipReason._value2member_map_ else SkipReason.UNKNOWN_TEMPLATE
                     skipped.append(SkipRecord(card_id, reason))
                 else:
                     cards.append(snapshot)
 
+        if progress is not None:
+            progress(len(selected_ids), len(selected_ids))
+        if reuse_progress is not None:
+            reuse_progress(cache.hits)
         deck_ids_seen = {str(_first(card, "did", "deck_id")) for card in raw_cards if _first(card, "did", "deck_id") is not None}
         if selected_decks is not None:
             deck_ids_seen.update(selected_decks)
@@ -1400,6 +1432,9 @@ class Anki260801Adapter:
                     retryable=False,
                 )
         self._validate_end(before)
+        if cache.schema is not None:
+            self._disk_faces.save(cache.entries)
+            self._faces = cache.entries
         return TypedSnapshot(
             manifest,
             decks,

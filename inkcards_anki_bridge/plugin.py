@@ -550,6 +550,7 @@ def _attach_snapshot_jobs(
         anki_build=compatibility.build or "39e4b0b4",
         generation_provider=lambda: runtime.collection_generation,
         runtime_epoch_provider=lambda: runtime.runtime_epoch,
+        cache_root=runtime.root,
     )
     def capture(collection):
         if not _collection_available(main_window, runtime):
@@ -717,12 +718,22 @@ def _attach_preparation(*, aqt_module, main_window, runtime):
     def available() -> bool:
         return _collection_available(main_window, runtime)
 
-    preparation = PreparedSync(runtime, operations, on_demand=True, host_available=available)
+    preparation = PreparedSync(runtime, operations, host_available=available)
     runtime._preparation = preparation
     runtime.router.snapshot_files_service.require_prepared = True
     timer = QTimer(main_window)
     timer.setInterval(500)
+    from aqt.utils import tooltip
+    from .ui.presenter import device_version_message
+    last_notice = None
+
     def tick() -> None:
+        nonlocal last_notice
+        notice = runtime.device_version_notice
+        if notice != last_notice:
+            last_notice = notice
+            if notice:
+                tooltip(device_version_message(notice), period=8000, parent=main_window)
         compact = runtime.compact_jobs
         if compact is not None:
             compact.resume_queued()

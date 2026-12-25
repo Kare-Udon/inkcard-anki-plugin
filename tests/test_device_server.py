@@ -92,6 +92,24 @@ class DeviceServerTests(unittest.TestCase):
         connection.close()
         return response.status, json.loads(data.decode("utf-8"))
 
+    def test_discovery_uses_socket_address_and_existing_pairing(self):
+        import hashlib
+        import hmac
+
+        token = "ab" * 32
+        self.store.register_device("device-a", token)
+        request = {"device_id": "device-a", "nonce": "aa" * 16}
+        url = "/v2/discover"
+        status, data = self.request("POST", url, request, {"Host": "evil", "X-InkCards-Local": "evil"})
+        self.assertEqual(status, 200)
+        target = f"127.0.0.1:{self.server.port}"
+        message = f"inkcards-discovery-v1|profile-a|device-a|{request['nonce']}|{target}"
+        proof = hmac.digest(hashlib.sha256(token.encode()).digest(), message.encode(), "sha256").hex()
+        self.assertEqual(data, {"proof": proof, "endpoint": target})
+        self.assertEqual(self.request("POST", url, dict(request, nonce=""))[0], 400)
+        self.store.revoke_device("device-a")
+        self.assertEqual(self.request("POST", url, request)[0], 403)
+
     def test_real_loopback_pair_handshake_and_deferred_pull(self) -> None:
         code = self.auth.issue_pairing_code()
         token = secrets.token_hex(32)
@@ -108,6 +126,14 @@ class DeviceServerTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(body["protocol"], "x4-2")
+        for version, outdated in [("0.2.9", True), ("0.2.98", False)]:
+            status, hello = self.request(
+                "POST", "/v2/handshake",
+                {"protocol": "x4-2", "device_id": "device-a", "session_id": "session-a"},
+                {"Authorization": "Bearer " + token, "X-InkCards-Version": version},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(hello["device_update_required"], outdated)
         status, body = self.request(
             "POST", "/v2/pull/open", {}, {"Authorization": "Bearer " + token}
         )

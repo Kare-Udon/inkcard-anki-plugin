@@ -993,11 +993,13 @@ class CompactApplicationService:
                 os.fsync(stream.fileno())
             try:
                 os.link(temporary, path)
-                directory_fd = os.open(path.parent, os.O_RDONLY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
+                # Windows 不能用普通文件描述符打开目录。临时文件已在建立硬链接前刷盘。
+                if os.name != "nt":
+                    directory_fd = os.open(path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
             except FileExistsError:
                 if path.read_text(encoding="utf-8") != text:
                     raise CompactApplicationError("legacy_source_changed", "已有不同恢复来源，禁止自动覆盖")

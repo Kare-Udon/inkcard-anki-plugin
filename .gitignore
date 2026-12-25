@@ -2,6 +2,7 @@
 /*
 !/.gitignore
 !/.gitattributes
+!/AGENTS.md
 !/README.md
 !/README.en.md
 !/__init__.py

@@ -72,6 +72,7 @@ class LifecycleController:
         self._deck_return_started: float | None = None
         self._ankiweb_sync_started: float | None = None
         self._media_sync_started: float | None = None
+        self._sync_finished_at: float | None = None
 
     @property
     def registered(self) -> bool:
@@ -202,8 +203,19 @@ class LifecycleController:
             return
         with self._lock:
             runtime, profile = self._runtime, self._runtime_profile
+            finished, self._sync_finished_at = self._sync_finished_at, None
         try:
             if runtime is None or not self._is_running(runtime) or self._profile_provider() != profile:
+                return
+            # AnkiWeb 同步结束紧接着会发出一次全量界面刷新，即使没有改卡。
+            # 只让这一条通知复查来源，真实编辑仍立即作废旧版本。
+            recheck = getattr(runtime, "recheck_collection_source", None)
+            if (
+                finished is not None and 0 <= time.monotonic() - finished <= 0.25
+                and all(getattr(changes, key, False) is True for key in relevant)
+                and callable(recheck)
+            ):
+                recheck()
                 return
             observer = getattr(runtime, "note_external_collection_change", None)
             if callable(observer):
@@ -229,6 +241,7 @@ class LifecycleController:
             runtime = self._runtime
             active = getattr(runtime, "ankiweb_sync_active", None)
             if runtime is not None:
+                self._sync_finished_at = None
                 self._ankiweb_sync_started = time.monotonic()
             if active is not None:
                 active.set()
@@ -240,8 +253,10 @@ class LifecycleController:
         with self._lock:
             runtime = self._runtime
             started, self._ankiweb_sync_started = self._ankiweb_sync_started, None
-        if started is not None and self._logging_core is not None:
-            self._logging_core.timing("ankiweb_collection_sync", int((time.monotonic() - started) * 1000))
+            finished = time.monotonic() if started is not None else None
+            self._sync_finished_at = finished
+        if started is not None and finished is not None and self._logging_core is not None:
+            self._logging_core.timing("ankiweb_collection_sync", int((finished - started) * 1000))
         recheck = getattr(runtime, "recheck_collection_source", None)
         if callable(recheck):
             recheck()
@@ -256,6 +271,9 @@ class LifecycleController:
                     self._media_sync_started = time.monotonic()
                 return
             started, self._media_sync_started = self._media_sync_started, None
+            recheck = getattr(self._runtime, "recheck_collection_source", None)
+        if started is not None and callable(recheck):
+            recheck()
         if started is not None and self._logging_core is not None:
             self._logging_core.timing("ankiweb_media_sync", int((time.monotonic() - started) * 1000))
 
@@ -321,6 +339,7 @@ class LifecycleController:
         self._runtime_profile = None
         self._deck_return_started = None
         self._ankiweb_sync_started = None
+        self._sync_finished_at = None
         self._media_sync_started = None
         return runtime
 

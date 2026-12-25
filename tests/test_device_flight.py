@@ -54,15 +54,30 @@ class DeviceFlightTests(DeviceRouteTests):
         self.assertNotIn("secret", path.read_text())
 
     def test_previous_diagnostic_version_and_file_phase_remain_supported(self):
-        for version in ("0.2.68", "0.2.69"):
+        for version in ("0.2.68", "0.2.69", "0.2.101", "0.2.102", "0.3.0", "0.3.12345"):
             old = self.report()
             old["app_version"] = version
             self.assertEqual(self.send(old)[0], 200)
+        for invalid in ("0.3.", "0.3.000", "0.3.1-dev", "0.3.123456", "0.3.1\n", "0.3.秘密", None, []):
+            self.assertEqual(self.send(dict(self.report(), app_version=invalid))[0], 422)
         current = self.report()
         current["events"][0]["stage"] = "file_existing"
         self.assertEqual(self.send(current)[0], 200)
         current["events"][0]["stage"] = "descriptor_existing"
         self.assertEqual(self.send(current)[0], 200)
+
+    def test_batch_and_storage_evidence_is_bounded(self):
+        report = self.report()
+        report["app_version"] = "0.2.99"
+        event = report["events"][0]
+        event.update(stage="batch_response", code="batch_save_io", bytes=2066718,
+                     elapsed=15300, received=15300, http=200, count=64, completed=0)
+        self.assertEqual(self.send(report)[0], 200)
+        event.update(stage="pack_append", code="io_error", bytes=97012, offset=12345678)
+        self.assertEqual(self.send(report)[0], 200)
+        for extra in [{"offset": -1}, {"bytes": 2097153}, {"http": True},
+                      {"path": "secret"}, {"code": "secret"}, {"count": 257}]:
+            self.assertEqual(self.send(dict(report, events=[dict(event, **extra)]))[0], 422)
 
     def test_disk_failure_has_no_success_ack(self):
         with patch(

@@ -199,6 +199,7 @@ class SnapshotJobsTests(unittest.TestCase):
         self.assertIsNone(payload())
         self.assertEqual(job.state, SnapshotJobState.PUBLISHED)
         self.assertIsNotNone(job.result)
+        self.assertEqual(job.card_progress, (1, 1))
 
     def test_http_poll_does_not_wait_for_atomic_publication(self):
         entered, release = threading.Event(), threading.Event()

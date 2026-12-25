@@ -172,6 +172,8 @@ def test_stale_publication_is_retried_without_marking_refresh_failed(scene):
 def test_on_demand_does_not_touch_collection_until_requested_and_idle(scene):
     runtime, scanner, prepare, jobs = scene
     prepare._on_demand = True
+    assert prepare.status()["state"] == "idle"
+    prepare.clock = lambda: 100
     busy = True
     prepare._host_available = lambda: not busy
     prepare.invalidate()
@@ -181,9 +183,18 @@ def test_on_demand_does_not_touch_collection_until_requested_and_idle(scene):
     assert status == 202 and body["state"] == "pending"
     prepare.tick()
     assert not hasattr(scanner, "complete")
+    assert prepare.status()["stage"] == "waiting_host"
     busy = False
     prepare.tick()
+    assert prepare.status()["stage"] == "scanning"
     scanner.finish("after")
+    jobs[-1].card_progress = (120, 9578)
+    jobs[-1].reused_faces = 118
+    prepare.clock = lambda: 107
+    _, progress = runtime.refresh_pull(**args(runtime), refresh_token=body["refresh_token"])
+    assert progress["preparation"] == "exporting"
+    assert progress["reused_faces"] == 118
+    assert (progress["completed"], progress["total"], progress["elapsed_seconds"]) == (120, 9578, 7)
     assert len(jobs) == 1
     complete(runtime, prepare, jobs[-1])
     assert runtime.refresh_pull(**args(runtime), refresh_token=body["refresh_token"])[0] == 200
@@ -388,3 +399,134 @@ def test_failed_timer_setup_closes_started_runtime(tmp_path):
             user_files_root=tmp_path / "addon",
         )
     server.stop.assert_called_once()
+
+
+def test_revalidated_base_requires_session_proof(scene, tmp_path):
+    runtime, scanner, prepare, jobs = scene
+    media = tmp_path / "media"
+    media.mkdir()
+    signature = SourceSignature("source", str(media), media_signature(media), 2**31)
+    prepare.tick()
+    scanner.finish(signature)
+    complete(runtime, prepare, jobs[-1])
+    base = jobs[-1].result.snapshot_id
+    prepare.recheck_source()
+    prepare.tick()
+    scanner.finish(signature)
+    with patch.object(runtime.store, "snapshot_has_only_own_reviews", return_value=True) as proof:
+        assert runtime.refresh_pull(**args(runtime), base_snapshot_id=base)[1]["pull_required"] is False
+        proof.return_value = False
+        assert runtime.refresh_pull(**args(runtime), base_snapshot_id=base)[1].get("pull_required", True)
+
+
+def test_idle_prepares_before_request_and_coalesces_edits(scene):
+    runtime, scanner, prepare, jobs = scene
+    now = 100
+    prepare.clock = lambda: now
+    prepare._host_available = lambda: False
+    prepare.tick()
+    assert not hasattr(scanner, "complete")
+    prepare._host_available = lambda: True
+    prepare.tick()
+    scanner.finish("initial")
+    now += 8
+    assert prepare.status()["elapsed_seconds"] == 8
+    assert runtime.refresh_pull(**args(runtime))[0] == 202
+    assert len(jobs) == 1
+    complete(runtime, prepare, jobs[-1])
+    assert runtime.refresh_pull(**args(runtime))[0] == 200
+    del scanner.complete
+    now += 30
+    prepare.tick()
+    assert not hasattr(scanner, "complete")
+    now += 30
+    prepare.tick()
+    assert not hasattr(scanner, "complete")
+    now += 240
+    prepare.tick()
+    scanner.finish("initial")
+    assert len(jobs) == 1
+    runtime.note_external_collection_change()
+    runtime.note_external_collection_change()
+    del scanner.complete
+    prepare.tick()
+    assert not hasattr(scanner, "complete")
+    now += 5
+    prepare.tick()
+    scanner.finish("edited")
+    assert len(jobs) == 2
+    complete(runtime, prepare, jobs[-1])
+    assert runtime.refresh_pull(**args(runtime))[0] == 200
+
+
+def test_background_ready_expired_before_device_arrives(scene):
+    runtime, scanner, prepare, jobs = scene
+    prepare.clock = lambda: 100
+    prepare.tick()
+    scanner.finish("initial")
+    complete(runtime, prepare, jobs[-1])
+    prepare.clock = lambda: 400
+    status, response = runtime.refresh_pull(**args(runtime))
+    assert status == 202
+    prepare.tick()
+    scanner.finish("media edited")
+    assert len(jobs) == 2
+    complete(runtime, prepare, jobs[-1])
+    status, ready = runtime.refresh_pull(**args(runtime), refresh_token=response["refresh_token"])
+    assert status == 200 and ready["snapshot_id"] == jobs[-1].result.snapshot_id
+
+
+def test_edits_debounce_and_manual_sync_expedites(scene):
+    runtime, scanner, prepare, jobs = scene
+    now = 100
+    prepare.clock = lambda: now
+    prepare.invalidate(debounce=True)
+    now += 4
+    prepare.invalidate(debounce=True)
+    now += 2
+    prepare.tick()
+    assert not hasattr(scanner, "complete")
+    now += 3
+    prepare.tick()
+    scanner.finish("one")
+    complete(runtime, prepare, jobs[-1])
+    now += 20
+    assert runtime.refresh_pull(**args(runtime))[0] == 200
+    prepare.invalidate(debounce=True)
+    assert runtime.refresh_pull(**args(runtime))[0] == 202
+    prepare.tick()
+    scanner.finish("two")
+    assert len(jobs) == 2
+
+
+def test_background_prunes_after_success_without_device(scene):
+    runtime, scanner, prepare, jobs = scene
+    ids = []
+    for i in range(4):
+        prepare._next_scan = 0
+        prepare.tick()
+        scanner.finish(str(i))
+        complete(runtime, prepare, jobs[-1])
+        ids.append(jobs[-1].result.snapshot_id)
+    prepare._pool.submit(lambda: None).result(timeout=3)
+    assert runtime.store._read(lambda db: {
+        row[0] for row in db.execute("SELECT snapshot_id FROM snapshots")
+    }) == set(ids[-2:])
+
+
+def test_ready_is_rechecked_on_external_media_change_or_rollover(scene, tmp_path):
+    runtime, scanner, prepare, jobs = scene
+    media = tmp_path / "media"
+    media.mkdir()
+    prepare.tick()
+    scanner.finish(SourceSignature("before", str(media), media_signature(media), 2**31))
+    complete(runtime, prepare, jobs[-1])
+    base = jobs[-1].result.snapshot_id
+    (media / "changed.png").write_bytes(b"new")
+    assert runtime.refresh_pull(**args(runtime), base_snapshot_id=base)[0] == 202
+    prepare.tick()
+    scanner.finish(SourceSignature("after", str(media), media_signature(media), 2**31))
+    complete(runtime, prepare, jobs[-1])
+    assert runtime.refresh_pull(**args(runtime))[0] == 200
+    with patch("inkcards_anki_bridge.anki.preparation.time.time", return_value=2**31):
+        assert runtime.refresh_pull(**args(runtime))[0] == 202

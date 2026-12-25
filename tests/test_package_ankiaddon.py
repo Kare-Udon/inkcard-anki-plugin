@@ -29,16 +29,18 @@ class PackageAnkiaddonTests(unittest.TestCase):
         return package_ankiaddon.write_package(root, output)
 
     def test_version_fields_and_archive_name_are_aligned(self) -> None:
-        expected_version = "0.2.0-preview.28"
+        expected_version = "0.3.0"
         manifest = json.loads((SOURCE_ROOT / "manifest.json").read_text(encoding="utf-8"))
         from inkcards_anki_bridge import __version__
 
         self.assertEqual(manifest["human_version"], expected_version)
+        self.assertEqual(manifest["max_point_version"], 261100)
+        self.assertEqual(package_ankiaddon.MAX_POINT_VERSION, 261100)
         self.assertEqual(__version__, expected_version)
         self.assertEqual(package_ankiaddon.HUMAN_VERSION, expected_version)
         self.assertEqual(
             package_ankiaddon.ARCHIVE_FILENAME,
-            "InkCards-Anki-Bridge-0.2.0-preview.28.ankiaddon",
+            "InkCards-Anki-Bridge-0.3.0.ankiaddon",
         )
 
     def test_real_build_contains_only_the_explicit_production_allowlist(self) -> None:
@@ -52,6 +54,7 @@ class PackageAnkiaddonTests(unittest.TestCase):
             self.assertEqual(names, [archive_name for _, archive_name in expected])
             self.assertIn("inkcards_anki_bridge/logging_control.py", names)
             self.assertIn("inkcards_anki_bridge/sync_policy.py", names)
+            self.assertIn("inkcards_anki_bridge/sync_cache.py", names)
             with zipfile.ZipFile(output) as archive:
                 infos = archive.infolist()
                 self.assertEqual(archive.namelist(), names)
@@ -129,13 +132,13 @@ class PackageAnkiaddonTests(unittest.TestCase):
     def test_repository_metadata_is_allowed_but_never_packaged(self) -> None:
         with tempfile.TemporaryDirectory(prefix="inkcards-package-test-") as name:
             root = self._copy_source(Path(name))
-            for filename in ("README.md", "README.en.md", ".gitignore", ".gitattributes"):
+            for filename in ("AGENTS.md", "README.md", "README.en.md", ".gitignore", ".gitattributes"):
                 (root / filename).write_text("repository metadata\n", encoding="utf-8")
             git_directory = root / ".git"
             git_directory.mkdir(exist_ok=True)
             (git_directory / "private-test-marker").write_text("not for distribution\n")
             names = self._build(root, Path(name) / "repository.ankiaddon")
-            self.assertFalse(set(names) & {"README.md", "README.en.md", ".gitignore", ".gitattributes"})
+            self.assertFalse(set(names) & {"AGENTS.md", "README.md", "README.en.md", ".gitignore", ".gitattributes"})
             self.assertFalse(any(member.startswith(".git/") for member in names))
 
     def test_unknown_repository_root_file_still_fails_closed(self) -> None:
@@ -210,7 +213,7 @@ class BlockLegacyImports:
 sys.meta_path.insert(0, BlockLegacyImports())
 import inkcards_anki_bridge
 
-assert inkcards_anki_bridge.__version__ == "0.2.0-preview.28"
+assert inkcards_anki_bridge.__version__ == "0.3.0"
 assert not any(
     name == "aqt" or name.startswith("aqt.")
     or name in {
@@ -234,7 +237,7 @@ print(inkcards_anki_bridge.__version__)
             capture_output=True,
             text=True,
         )
-        self.assertEqual(result.stdout.strip(), "0.2.0-preview.28")
+        self.assertEqual(result.stdout.strip(), "0.3.0")
 
 
 if __name__ == "__main__":

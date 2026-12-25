@@ -233,6 +233,24 @@ class ArtifactCapacityTests(unittest.TestCase):
 
 
 class SyncStatusTests(unittest.TestCase):
+    def test_version_warning_clears_without_changing_sync_state(self):
+        with tempfile.TemporaryDirectory() as temp, patch("inkcards_anki_bridge.runtime.DeviceServer", FakeServer):
+            runtime = AddonRuntime(profile_id="p", root=temp).start()
+            try:
+                runtime.store.register_device("d", "token-a")
+                request = json.dumps({"protocol": "x4-2", "device_id": "d", "session_id": "s"}).encode()
+                headers = {"Authorization": "Bearer token-a"}
+                for version, notice in [(None, "unknown"), ("0.2.95", "old"), ("0.2.98", None)]:
+                    if version:
+                        headers["X-InkCards-Version"] = version
+                    response = runtime.router.dispatch("POST", "/v2/handshake", headers, request)
+                    self.assertEqual(response.status, 200)
+                    runtime._observe_device_sync("downloading")
+                    self.assertEqual(runtime.status()["device_version_notice"], notice)
+                    self.assertEqual(runtime.status()["sync"]["stage"], "downloading")
+            finally:
+                runtime.stop()
+
     def test_snapshot_publication_is_prepared_and_only_commit_is_completed(self):
         from inkcards_anki_bridge.services.snapshot_files import ArtifactError
         with tempfile.TemporaryDirectory() as temp, patch("inkcards_anki_bridge.runtime.DeviceServer", FakeServer):
@@ -263,7 +281,7 @@ class SyncStatusTests(unittest.TestCase):
 
 class SourceCapacityTests(unittest.TestCase):
     def _collection(self):
-        collection = FakeCollection([FakeCard(i, 10 if i <= 32000 else 20) for i in range(1, 33001)])
+        collection = FakeCollection([FakeCard(i, 10 if i <= 100_000 else 20) for i in range(1, 101_001)])
         collection.decks.all_names_and_ids = lambda **kw: [SimpleNamespace(id=10, name="Large"),
                                                           SimpleNamespace(id=20, name="Kept")]
         collection.find_cards = lambda query, order=False: list(collection.cards)
@@ -275,6 +293,7 @@ class SourceCapacityTests(unittest.TestCase):
     def test_excluded_source_over_limit_can_sync_small_effective_range(self):
         collection, adapter = self._collection()
         self.assertEqual(len(adapter.resolve_excluded_card_ids(collection, ["10"])), 1000)
+        self.assertEqual(len(adapter.resolve_excluded_card_ids(collection, ["20"])), 100_000)
         with self.assertRaises(Exception) as caught:
             adapter.resolve_excluded_card_ids(collection, [])
         self.assertEqual(caught.exception.code, "scope_too_large")

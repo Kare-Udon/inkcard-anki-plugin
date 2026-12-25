@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple, Union
 
+from .device.discovery import Publisher
 from .device.auth import DeviceAuthenticator
 from .device.routes import DeviceRouter, RouteLimits
 from .device.request_log import DeviceRequestLog
@@ -84,6 +85,7 @@ class AddonRuntime:
         self._root = Path(root)
         self._host = validate_bind_host(host)
         self._port = validate_bind_port(port)
+        self._publisher = None
         self._route_limits = route_limits
         self._server_limits = server_limits
         self._logging_core = logging_core or AddonLogger(self._root, policy=DEFAULT_LOGGING_POLICY)
@@ -110,6 +112,7 @@ class AddonRuntime:
         self._refresh_lock = threading.RLock()
         self._refresh_requests: Dict[str, Dict[str, Any]] = {}
         self._sync_policy = SyncPolicyStore(self._root, self._profile_id)
+        self.device_version_notice: Optional[str] = None
         self._sync_state: Dict[str, Any] = {"stage": "idle", "state": "idle", "error": None}
 
     @property
@@ -285,6 +288,9 @@ class AddonRuntime:
                 self._last_snapshot = None
                 self._state = "running"
                 self._accepting = True
+                if not ipaddress.ip_address(self._host).is_loopback:
+                    self._publisher = Publisher(self.profile_id, self._host, self._last_bind[1], self._logging_core)
+                    self._publisher.start()
                 return self
             except BaseException:
                 try:
@@ -315,6 +321,7 @@ class AddonRuntime:
                 return
             self._state = "stopping"
             self._accepting = False
+            publisher, self._publisher = self._publisher, None
             preparation, self._preparation = self._preparation, None
             server = self._server
             snapshots = self._snapshots
@@ -335,6 +342,8 @@ class AddonRuntime:
             # closure 可能仍由 Anki 宿主完成，但不能再更新旧 runtime 缓存。
             self._runtime_epoch = None
         try:
+            if publisher is not None:
+                publisher.stop()
             if preparation is not None:
                 preparation.close()
             if snapshot_jobs is not None:
@@ -553,6 +562,9 @@ class AddonRuntime:
 
     def _observe_device_sync(self, stage: str, **details: Any) -> None:
         with self._lock:
+            if stage == "compatibility":
+                self.device_version_notice = details.get("notice")
+                return
             if stage == "committed" and details.get("transfer_id") and self._store is not None:
                 def committed_time(db: Any) -> Any:
                     row = db.execute("SELECT updated_at_ms FROM artifact_transfers WHERE profile_id=? "
@@ -833,7 +845,7 @@ class AddonRuntime:
             self._store.set_collection_generation(before + 1)
             self._collection_generation = before + 1
         if getattr(self, "_preparation", None) is not None:
-            self._preparation.invalidate()
+            self._preparation.invalidate(debounce=True)
         return before + 1
 
     def status(self) -> Dict[str, Any]:
@@ -847,6 +859,7 @@ class AddonRuntime:
             store = self._store
             last_snapshot = self._last_snapshot
             catalog_jobs = self._catalog_jobs
+            publisher = self._publisher
             cached_counts = dict(self._last_counts)
         last_catalog = catalog_jobs.last_catalog if state == "running" and catalog_jobs is not None else None
         last_preflight = catalog_jobs.last_preflight if state == "running" and catalog_jobs is not None else None
@@ -885,8 +898,10 @@ class AddonRuntime:
                 "snapshot_limit": last_preflight.snapshot_limit if last_preflight is not None else None,
                 "within_limit": last_preflight.within_limit if last_preflight is not None else None,
             },
+            "discovery": publisher.status() if publisher else None,
             "preparation": self._preparation.status() if self._preparation is not None else None,
             "persistence": counts,
+            "device_version_notice": self.device_version_notice,
             "sync": self._current_sync_status(),
         }
 
@@ -975,7 +990,7 @@ class AddonRuntime:
             try:
                 result["snapshots"] = int(
                     connection.execute(
-                        "SELECT count(*) FROM snapshots WHERE profile_id=?",
+                        "SELECT count(*) FROM snapshots WHERE profile_id=? AND manifest_json<>''",
                         (store.profile_id,),
                     ).fetchone()[0]
                 )

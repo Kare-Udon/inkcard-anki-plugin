@@ -208,6 +208,31 @@ class SnapshotFilesHttpTests(unittest.TestCase):
         self.assertEqual(status, 200, opened)
         return opened
 
+    def test_batch_and_paged_inventory(self):
+        opened = self.open_artifacts()
+        self.assertNotIn("card_ids", opened["manifest"]["metadata"]["manifest"]["scope"])
+        base = {"device_id": "device-a", "session_id": "session-a", "transfer_id": opened["transfer_id"]}
+
+        def post(action, **extra):
+            return self.request("POST", "/v2/artifacts/" + action, {**base, **extra}, self.headers)
+
+        status, page, _ = post("manifest", page_index=0)
+        self.assertEqual(status, 200)
+        ids = [entry["id"] for entry in reversed(page["files"])]
+        status, raw, _ = post("batch", file_ids=ids[:2])
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, b"".join(post("file", file_id=d)[1] for d in ids[:2]))
+        self.assertEqual(post("batch", file_ids=ids[:1] * 2)[0], 422)
+        self.assertEqual(post("batch", file_ids=[ids[0], "0" * 64])[0], 404)
+        self.assertEqual(post("present", file_ids=["0" * 64])[0], 404)
+        self.assertEqual(post("batch", file_ids=[])[0], 422)
+        self.assertNotEqual(post("batch", file_ids=ids, session_id="foreign")[0], 200)
+        key = str(uuid.uuid4())
+        self.assertEqual(post("commit", commit_key=key, present_file_ids=[])[0], 409)
+        for _ in range(2):
+            self.assertEqual(post("present", file_ids=ids[2:])[0], 200)
+        self.assertEqual(post("commit", commit_key=key, present_file_ids=[])[0], 200)
+
     def test_real_http_download_commit_receipt_and_identity_checks(self) -> None:
         stale_ids = [hashlib.sha256(("stale-%d" % i).encode()).hexdigest() for i in range(25)]
         opened = self.open_artifacts(stale_ids)
@@ -647,3 +672,29 @@ class SnapshotFilesHttpTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_incremental_slot_encoding(tmp_path):
+    from unittest.mock import patch
+    from inkcards_anki_bridge.services import snapshot_files as module
+
+    store = ProfileStore(tmp_path, profile_id="profile-a")
+    files = SnapshotFilesService(store)
+    records = {"a": {"question": "old"}, "b": {"question": "unchanged"}}
+    def pack():
+        return files._stable_files(scope_id="scope", kind="text", records=records, package_limit=98304)
+    try:
+        pack()
+        records["a"]["question"] = "new"
+        with patch.object(module, "_json", wraps=module._json) as encode:
+            result = pack()
+            assert encode.call_count == 1
+        with patch.object(module, "_json", wraps=module._json) as encode:
+            restarted = SnapshotFilesService(store)
+            assert result == restarted._stable_files(
+                scope_id="scope", kind="text", records=records, package_limit=98304)
+            assert encode.call_count == 0
+        assert result == SnapshotFilesService(store)._stable_files(
+            scope_id="scope", kind="text", records=records, package_limit=98304)
+    finally:
+        store.close()

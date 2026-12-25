@@ -28,7 +28,7 @@ from .adopted_restore import (
     verify_adopted_prestate,
 )
 from .application_context import SnapshotApplicationContext
-from .compatibility import supports_compact_anki_build
+from .compatibility import CompatibilityError, canonical_anki_version, supports_compact_anki_build
 from .compact_projection import (
     MAX_ANSWERED_AT_MS,
     MAX_DURATION_MS,
@@ -218,12 +218,10 @@ def _anki_types() -> tuple[Any, Any, Any, Any]:
 
 
 def _canonical_version(version: Any) -> Optional[str]:
-    if not isinstance(version, str):
+    try:
+        return canonical_anki_version(version)
+    except CompatibilityError:
         return None
-    match = re.fullmatch(r"\s*(\d+)\.(\d+)\.(\d+)\s*", version)
-    if match is None:
-        return None
-    return ".".join(str(int(part)) for part in match.groups())
 
 
 def _version_values() -> tuple[Optional[str], Optional[str]]:

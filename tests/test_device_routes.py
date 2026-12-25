@@ -64,6 +64,23 @@ class DeviceRouteTests(unittest.TestCase):
             "payload": {"card_id": "card-%d" % sequence, "rating": rating},
         }
 
+    def test_version_notice_only_after_authenticated_handshake(self):
+        events = []
+        self.router.sync_observer = lambda stage, **kw: events.append((stage, kw))
+        payload = {"protocol": "x4-2", "device_id": "device-a", "session_id": "session-a"}
+        self.assertNotEqual(self.call("POST", "/v2/handshake", payload)[0], 200)
+        self.assertFalse(events)
+        for version, notice in [(None, "unknown"), ("bad", "unknown"), ("0.2.9", "old"),
+                                ("0.2.98", None), ("0.2.101", None), ("0.2.102", None), ("0.3.0", None), ("0.3.999", None), ("1.0.0", None)]:
+            headers = dict(self.headers)
+            if version:
+                headers["x-inkcards-version"] = version
+            status, body = self.call("POST", "/v2/handshake", payload, headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(body["plugin_version"], "0.3.0")
+            self.assertEqual(body["device_update_required"], notice == "old")
+            self.assertEqual(events[-1], ("compatibility", {"notice": notice}))
+
     def test_handshake_negotiates_limits_and_does_not_return_card_library(self) -> None:
         status, body = self.call(
             "POST",

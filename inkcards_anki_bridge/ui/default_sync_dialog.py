@@ -15,6 +15,33 @@ def _load_qt() -> Any:
     return qt
 
 
+def _lan_addresses(host: str, port: str) -> str:
+    """只列出本机活动网卡，不向外部服务探测地址。"""
+    if not port.isdecimal():
+        return ""
+    if host not in {"0.0.0.0", "::"}:
+        return f"电脑地址\nhttp://{host}:{port}" if "." in host else ""
+    try:
+        from PyQt6.QtNetwork import QNetworkInterface as Interface
+    except ImportError:
+        return ""
+    addresses = []
+    for interface in Interface.allInterfaces():
+        if interface.name().startswith("feth"):
+            continue
+        if not interface.flags() & Interface.InterfaceFlag.IsRunning:
+            continue
+        if interface.type() not in {Interface.InterfaceType.Wifi, Interface.InterfaceType.Ethernet}:
+            continue
+        for entry in interface.addressEntries():
+            ip = entry.ip()
+            _, is_ipv4 = ip.toIPv4Address()
+            if is_ipv4 and not ip.isLinkLocal() and not ip.isLoopback():
+                kind = "Wi-Fi" if interface.type() == Interface.InterfaceType.Wifi else "有线"
+                addresses.append(f"{kind}  http://{ip.toString()}:{port}")
+    return "电脑地址\n" + "\n".join(dict.fromkeys(addresses)) if addresses else ""
+
+
 def _profile_name(parent: Any) -> str:
     manager = getattr(parent, "pm", None)
     value = getattr(manager, "name", None)
@@ -149,6 +176,7 @@ class InkCardsDialog:
         self._status_headline.setObjectName("sectionTitle")
         self._status_detail = qt.QLabel()
         self._status_detail.setObjectName("muted")
+        self._status_detail.setWordWrap(True)
         status_text = qt.QVBoxLayout()
         status_text.addWidget(self._status_headline)
         status_text.addWidget(self._status_detail)
@@ -530,7 +558,9 @@ class InkCardsDialog:
             )
             self._open_settings_link.setVisible(True)
         else:
-            self._lan_notice.setText("")
+            if self._poll_count % 6 == 0 or not hasattr(self, "_addresses"):
+                self._addresses = _lan_addresses(state.status.host_text, state.status.port_text)
+            self._lan_notice.setText("\n".join(filter(None, (state.status.discovery_text, self._addresses))))
             self._open_settings_link.setVisible(False)
 
         if state.sync_policy_error:

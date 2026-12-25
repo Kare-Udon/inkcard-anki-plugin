@@ -180,6 +180,14 @@ def _canonical(value: Any) -> bytes:
         raise SnapshotError("snapshot_invalid") from None
 
 
+def _with_encoded_cards(envelope, encoded):
+    """保持规范 JSON 的键序，卡片字节来自同一次已校验的快照。"""
+    return b"{" + b",".join(
+        _canonical(key) + b":" + (encoded if key == "cards" else _canonical(envelope[key]))
+        for key in sorted(envelope)
+    ) + b"}"
+
+
 def _decode_object(raw: str) -> Dict[str, Any]:
     try:
         value = json.loads(raw)
@@ -304,6 +312,7 @@ class SnapshotService:
         scope_id: str,
         snapshot_generation: int,
         applied_watermark: int,
+        cards_out: Optional[list] = None,
     ) -> Tuple[Dict[str, Any], str]:
         """从已持久化的完整 payload 严格投影出无 cards metadata。"""
 
@@ -384,6 +393,8 @@ class SnapshotService:
             if set(metadata) != _SNAPSHOT_METADATA_KEYS or "cards" in metadata:
                 raise SnapshotError("snapshot_corrupt")
             metadata_hash = hashlib.sha256(_canonical(metadata)).hexdigest()
+            if cards_out is not None:
+                cards_out.extend(payload["cards"])
             return metadata, metadata_hash
         except SnapshotError:
             raise SnapshotError("snapshot_corrupt", status=503, retryable=True) from None
@@ -430,10 +441,12 @@ class SnapshotService:
         page_index: int,
         cards: Sequence[Mapping[str, Any]],
         is_last: bool,
+        card_bytes: Optional[bytes] = None,
     ) -> Tuple[bytes, str, Optional[str]]:
-        card_list = [_plain_json(card) for card in cards]
+        if card_bytes is None:
+            card_bytes = _canonical(cards)
         page_hash = hashlib.sha256(
-            _canonical({"page_index": page_index, "cards": card_list})
+            _with_encoded_cards({"page_index": page_index, "cards": cards}, card_bytes)
         ).hexdigest()
         cursor = None if is_last else self._cursor(snapshot_id, page_index)
         page: Dict[str, Any] = {
@@ -444,7 +457,7 @@ class SnapshotService:
             "snapshot_generation": generation,
             "applied_watermark": {"known": applied_watermark},
             "page_index": page_index,
-            "cards": card_list,
+            "cards": cards,
             "page_hash": page_hash,
             "cursor": cursor,
             "complete": is_last,
@@ -455,12 +468,12 @@ class SnapshotService:
         # page_bytes is part of the wire envelope. Iterate to its fixed
         # decimal representation so the stored budget is the actual UTF-8 size.
         for _ in range(4):
-            wire = _canonical(page)
+            wire = _with_encoded_cards(page, card_bytes)
             measured = len(wire)
             if page["page_bytes"] == measured:
-                break
+                return wire, page_hash, cursor
             page["page_bytes"] = measured
-        wire = _canonical(page)
+        wire = _with_encoded_cards(page, card_bytes)
         return wire, page_hash, cursor
 
     def publish(self, snapshot: Any, **kwargs: Any) -> PublishedSnapshot:
@@ -536,7 +549,11 @@ class SnapshotService:
         payload_object["scope_id"] = scope_id
         payload_object["snapshot_generation"] = selected_generation
         payload_object["applied_watermark"] = {"known": selected_watermark}
-        payload_bytes = _canonical(payload_object)
+        # 同一张卡的规范字节同时用于快照摘要、分页计量、页摘要与最终响应。
+        encoded = [_canonical(card) for card in cards]
+        payload_bytes = _with_encoded_cards(
+            payload_object, b"[" + b",".join(encoded) + b"]"
+        )
         checksum = hashlib.sha256(payload_bytes).hexdigest()
         selected_snapshot_id = (
             _validate_text(snapshot_id, "snapshot_id", 256)
@@ -567,7 +584,7 @@ class SnapshotService:
         current_bytes = 0
         empty_page_bytes = None
         budget_without_size = self.page_bytes - len(str(self.page_bytes))
-        for card in prepared_cards:
+        for card, raw in zip(prepared_cards, encoded):
             if len(current) >= self.max_cards_per_page:
                 chunks.append(current)
                 current = []
@@ -585,7 +602,7 @@ class SnapshotService:
                     is_last=False,
                 )
                 empty_page_bytes = len(envelope) - len(str(len(envelope)))
-            card_bytes = len(_canonical(card))
+            card_bytes = len(raw)
             candidate_bytes = current_bytes + card_bytes + (1 if current else 0)
             if empty_page_bytes + candidate_bytes > budget_without_size:
                 if not current:
@@ -616,6 +633,7 @@ class SnapshotService:
 
         pages: List[Tuple[int, str, str, int, Optional[str], bool]] = []
         page_wire_sizes: List[int] = []
+        offset = 0
         for page_index, chunk in enumerate(chunks):
             wire, page_hash, cursor = self._page_wire(
                 snapshot_id=selected_snapshot_id,
@@ -625,10 +643,12 @@ class SnapshotService:
                 applied_watermark=selected_watermark,
                 page_index=page_index,
                 cards=chunk,
+                card_bytes=b"[" + b",".join(encoded[offset:offset + len(chunk)]) + b"]",
                 is_last=page_index == len(chunks) - 1,
             )
             if len(wire) > self.page_bytes:
                 raise SnapshotError("snapshot_unpageable", status=413)
+            offset += len(chunk)
             page_json = wire.decode("utf-8")
             pages.append(
                 (

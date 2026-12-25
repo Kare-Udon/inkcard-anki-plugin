@@ -135,3 +135,35 @@ class PluginSnapshotJobsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_plugin_timer_starts_preparation_without_device(tmp_path):
+    from unittest.mock import Mock
+
+    host = fake_aqt(tmp_path / "profile")
+    host.mw.state = "review"
+    timer = Mock()
+    FakeQueryOp.created.clear()
+    with (
+        patch("inkcards_anki_bridge.runtime.DeviceServer", FakeServer),
+        patch("aqt.qt.QObject", SimpleNamespace),
+        patch("aqt.qt.QTimer", return_value=timer),
+    ):
+        runtime = start_in_anki(aqt_module=host, user_files_root=tmp_path / "user_files")
+        try:
+            timer.start.assert_called_once()
+            tick = timer.timeout.connect.call_args.args[0]
+            tick()
+            assert not FakeQueryOp.created
+            host.mw.state = "deckBrowser"
+            runtime.ankiweb_sync_active.set()
+            tick()
+            assert not FakeQueryOp.created
+            runtime.ankiweb_sync_active.clear()
+            tick()
+            tick()
+            assert len(FakeQueryOp.created) == 1
+            assert FakeQueryOp.created[0].started
+        finally:
+            runtime.stop()
+        timer.stop.assert_called_once()

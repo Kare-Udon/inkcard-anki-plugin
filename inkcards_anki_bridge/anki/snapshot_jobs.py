@@ -198,6 +198,9 @@ class SnapshotJob:
         self._publication: Any = None
         self._error: Optional[BaseException] = None
         self._applied_watermark: Optional[int] = None
+        # 工作线程整体替换不可变计数，轮询无需等待发布锁。
+        self.card_progress: Optional[Tuple[int, int]] = None
+        self.reused_faces = 0
 
     @property
     def state(self) -> SnapshotJobState:
@@ -416,6 +419,8 @@ class SnapshotJobManager:
                 max_card_ids=self._max_card_ids,
                 batch_size=self._export_batch_size,
                 cancel_check=lambda: self._ensure_active(job),
+                progress=lambda done, total: setattr(job, "card_progress", (done, total)),
+                reuse_progress=lambda count: setattr(job, "reused_faces", count),
             )
 
             # 音频专用卡属于设备能力过滤；其他导出错误仍阻断提交。

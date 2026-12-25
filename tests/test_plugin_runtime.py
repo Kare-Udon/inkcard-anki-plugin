@@ -137,6 +137,7 @@ class PluginRuntimeTests(unittest.TestCase):
 
             def __init__(self) -> None:
                 self._lock = threading.RLock()
+                self.ankiweb_sync_active = threading.Event()
                 self.manager = None
 
             def snapshot_context(self):

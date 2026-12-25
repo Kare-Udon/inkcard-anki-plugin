@@ -61,6 +61,8 @@ class LifecycleTests(unittest.TestCase):
             self.hooks.deck_browser_did_render.emit(object())
             self.hooks.sync_will_start.emit()
             self.hooks.sync_did_finish.emit()
+            runtime.recheck_collection_source.assert_called_once_with()
+            runtime.recheck_collection_source.reset_mock()
             self.hooks.media_sync_did_start_or_stop.emit(True)
             self.hooks.media_sync_did_start_or_stop.emit(False)
         self.assertEqual(
@@ -68,6 +70,36 @@ class LifecycleTests(unittest.TestCase):
             [("deck_browser", 21000), ("ankiweb_collection_sync", 23000), ("ankiweb_media_sync", 2000)],
         )
         runtime.recheck_collection_source.assert_called_once_with()
+
+    def test_sync_refresh_rechecks_once_and_does_not_hide_real_edits(self):
+        for name in ("sync_will_start", "sync_did_finish", "operation_did_execute"):
+            setattr(self.hooks, name, FakeHook())
+        self.controller.register()
+        self.hooks.profile_did_open.emit()
+        runtime = self.created[0]
+        runtime.note_external_collection_change = Mock()
+        runtime.recheck_collection_source = Mock()
+        refresh = SimpleNamespace(card=True, note=True, deck=True, notetype=True,
+                                  config=True, deck_config=True, study_queues=True)
+        emit = self.hooks.operation_did_execute.emit
+        with patch("inkcards_anki_bridge.lifecycle.time.monotonic", return_value=100) as clock:
+            self.hooks.sync_will_start.emit()
+            self.hooks.sync_did_finish.emit()
+            runtime.recheck_collection_source.reset_mock()
+            emit(refresh, None)
+            runtime.note_external_collection_change.assert_not_called()
+            runtime.recheck_collection_source.assert_called_once_with()
+            emit(refresh, None)
+            runtime.note_external_collection_change.assert_called_once_with()
+            self.hooks.sync_will_start.emit()
+            self.hooks.sync_did_finish.emit()
+            emit(SimpleNamespace(card=True), None)
+            self.assertEqual(runtime.note_external_collection_change.call_count, 2)
+            self.hooks.sync_will_start.emit()
+            self.hooks.sync_did_finish.emit()
+            clock.return_value += 1
+            emit(refresh, None)
+            self.assertEqual(runtime.note_external_collection_change.call_count, 3)
 
     def test_external_changes_advance_current_runtime_and_own_late_callbacks_do_not(self) -> None:
         from inkcards_anki_bridge.anki.operations import CompactOperationInitiator

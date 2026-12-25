@@ -30,10 +30,10 @@ _SAFE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,119}\Z")
 _METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"})
 _ROUTES = frozenset(
     {
-        "/v2/diagnostics/report", "/v2/pair", "/v2/pair/confirm", "/v2/handshake", "/v2/reviews", "/v2/receipts",
+        "/v2/diagnostics/report", "/v2/pair", "/v2/pair/confirm", "/v2/handshake", "/v2/discover", "/v2/reviews", "/v2/receipts",
         "/v2/sync/status", "/v2/pull/open", "/v2/pull/refresh", "/v2/pull/page",
         "/v2/pull/commit", "/v2/artifacts/open", "/v2/artifacts/manifest",
-        "/v2/artifacts/file", "/v2/artifacts/commit", "/v2/artifacts/status",
+        "/v2/artifacts/file", "/v2/artifacts/batch", "/v2/artifacts/present", "/v2/artifacts/commit", "/v2/artifacts/status",
         "/v2/override/prepare", "/v2/override/confirm", "/v3/reviews/compact",
         "/v3/receipts/compact",
     }

@@ -23,6 +23,59 @@ from inkcards_anki_bridge.storage import ProfileStore
 
 
 class NativeSnapshotContextTests(unittest.TestCase):
+    def test_restart_reuses_faces_and_invalidates_only_changed_notes(self):
+        ids = self._add_cards(12)
+        def restart():
+            adapter = Anki260801Adapter(
+                lambda: self.collection, lambda: "profile-native", "profile-native",
+                buildinfo.version, buildinfo.buildhash, cache_root=self.root,
+            )
+            with patch.object(adapter, "_render_face", wraps=adapter._render_face) as render:
+                result = adapter.export_snapshot(card_ids=ids)
+                return render.call_count, result.to_dict()
+
+        count, original = restart()
+        self.assertEqual(count, len(ids))
+        self.assertEqual(restart(), (0, original))
+        note = self.collection.get_card(int(ids[0])).note()
+        note.fields[0] = "重启后修改"
+        self.collection.update_note(note)
+        count, changed = restart()
+        self.assertEqual(count, 1)
+        self.assertNotEqual(changed, original)
+        self.assertEqual(restart(), (0, changed))
+        import sqlite3
+        with closing(sqlite3.connect(self.root / "sync-cache.sqlite3")) as db:
+            db.execute("update entries set payload=x'00' where kind='face' and card_id=?", (ids[1],))
+            db.commit()
+        self.assertEqual(restart(), (1, changed))
+        self.assertEqual(restart(), (0, changed))
+
+    def test_incremental_render_matches_cold_after_note_and_template_edit(self):
+        ids = self._add_cards(8)
+
+        def export():
+            return self.adapter.export_snapshot_from_collection(
+                self.collection, card_ids=ids, context=("profile-native", 9, "epoch-native"),
+            )
+
+        export()
+        note = self.collection.get_card(int(ids[0])).note()
+        note.fields[0] = "已修改"
+        self.collection.update_note(note)
+        with patch.object(self.adapter, "_render_face", wraps=self.adapter._render_face) as render:
+            warm = export()
+            self.assertEqual(render.call_count, 1)
+            self.adapter._faces.clear()
+            self.assertEqual(warm, export())
+            render.reset_mock()
+            model = self.collection.models.by_name("Basic")
+            model["tmpls"][0]["qfmt"] = "前缀 " + model["tmpls"][0]["qfmt"]
+            self.collection.models.save(model)
+            updated = export()
+            self.assertEqual(render.call_count, len(ids))
+            self.assertTrue(all("前缀" in card.question for card in updated.cards))
+
     def test_isolated_copy_matches_live_export_and_preserves_live_undo(self) -> None:
         card_ids = self._add_cards(20)
         context = ("profile-native", 9, "epoch-native")
