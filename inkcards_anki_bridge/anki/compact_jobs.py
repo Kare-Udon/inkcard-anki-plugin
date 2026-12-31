@@ -12,6 +12,7 @@ from collections import OrderedDict, deque
 from enum import Enum
 from typing import Any, Callable, Deque, Dict, Optional, Tuple
 
+from ..error_catalog import BY_CODE
 from .operations import (
     CollectionOpAdapter,
     CollectionStartRejected,
@@ -111,6 +112,7 @@ class CompactJob:
         self._operation_result: Optional[OperationResult] = None
         self._result_status: Optional[str] = None
         self._reason: Optional[str] = None
+        self._diagnostic: Optional[str] = None
         self._generation_before: Optional[int] = None
         self._generation_after: Optional[int] = None
         self._events_applied = 0
@@ -301,6 +303,23 @@ class CompactJobManager:
         with self._lock:
             job = self._active_by_key.get(key) or self._latest_by_key.get(key)
         return job.to_dict() if job is not None else None
+
+    def writeback_issue(self) -> Optional[str]:
+        """只向电脑面板报告各会话最近一次未解决的写回失败，不改变收据与重试语义。"""
+        fallbacks = {
+            CompactJobState.UNKNOWN: "application_unknown",
+            CompactJobState.CONFLICT: "application_conflict",
+            CompactJobState.BLOCKED: "application_blocked",
+            CompactJobState.FAILED: "collection_operation_failed",
+        }
+        with self._lock:
+            for job in reversed(self._jobs.values()):
+                if self._latest_by_key.get((job.device_id, job.session_id)) is not job:
+                    continue
+                if job._state in fallbacks:
+                    cause = job._diagnostic or job._reason
+                    return cause if cause in BY_CODE else fallbacks[job._state]
+        return None
 
     def _reviewer_gate(self) -> bool:
         try:
@@ -553,6 +572,9 @@ class CompactJobManager:
         if code == "reviewer_owns_collection":
             state, reason = CompactJobState.BLOCKED, "reviewer_owns_collection"
         elif operation_result is not None and operation_result.executed is True:
+            # 异常细节只用于诊断。已执行的操作仍是 unknown，禁止自动重试。
+            if isinstance(code, str) and code in BY_CODE:
+                job._diagnostic = code
             state, reason = CompactJobState.UNKNOWN, "collection_operation_failed_after_start"
         elif operation_result is not None and operation_result.state is OperationState.CANCELED:
             state, reason = CompactJobState.CANCELED, "canceled_before_start"

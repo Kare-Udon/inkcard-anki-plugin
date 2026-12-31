@@ -12,12 +12,16 @@ _VERSION_RE = re.compile(r"^\s*(\d+)\.(\d+)(?:\.(\d+))?\s*$")
 
 
 class AnkiAdapterError(Exception):
-    def __init__(self, code: str, message: str, *, status: int = 503, retryable: bool = True) -> None:
+    def __init__(
+        self, code: str, message: str, *, status: int = 503, retryable: bool = True,
+        reason: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.status = status
         self.retryable = retryable
+        self.reason = reason
 
 
 def canonical_anki_version(value: str) -> str:

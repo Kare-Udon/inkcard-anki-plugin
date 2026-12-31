@@ -32,6 +32,16 @@ class DeviceFlightTests(DeviceRouteTests):
             self.headers if headers is None else headers,
         )
 
+    def test_only_known_causes_allowed_on_sync_failure(self):
+        report = self.report()
+        report["app_version"] = "0.4.0"
+        event = report["events"][0]
+        event.update(stage="sync_failure", code="fsrs_disabled", http=409)
+        self.assertEqual(self.send(report)[0], 200)
+        for update in ({"code": "secret_token"}, {"code": ["fsrs_disabled"]},
+                       {"stage": "file_hash"}, {"http": 600}, {"message": "private"}):
+            self.assertEqual(self.send(dict(report, events=[dict(event, **update)]))[0], 422)
+
     def test_authenticated_bounded_report_is_persisted(self):
         self.assertEqual(self.send(self.report())[0], 200)
         path = self.store.root / "diagnostics/device-flight.jsonl"
@@ -54,11 +64,17 @@ class DeviceFlightTests(DeviceRouteTests):
         self.assertNotIn("secret", path.read_text())
 
     def test_previous_diagnostic_version_and_file_phase_remain_supported(self):
-        for version in ("0.2.68", "0.2.69", "0.2.101", "0.2.102", "0.3.0", "0.3.12345"):
+        for version in (
+            "0.2.68", "0.2.69", "0.2.101", "0.2.102", "0.3.0", "0.3.12345",
+            "0.4.0", "0.4.1", "0.4.99999",
+        ):
             old = self.report()
             old["app_version"] = version
             self.assertEqual(self.send(old)[0], 200)
-        for invalid in ("0.3.", "0.3.000", "0.3.1-dev", "0.3.123456", "0.3.1\n", "0.3.秘密", None, []):
+        for invalid in (
+            "0.3.", "0.3.000", "0.3.1-dev", "0.3.123456", "0.3.1\n", "0.3.秘密",
+            "0.4.", "0.4.000", "0.4.1-dev", "0.4.123456", "0.4.1\n", "0.4.秘密", "0.5.0", None, [],
+        ):
             self.assertEqual(self.send(dict(self.report(), app_version=invalid))[0], 422)
         current = self.report()
         current["events"][0]["stage"] = "file_existing"

@@ -8,11 +8,14 @@ runtime 的设备管理、catalog/preflight/snapshot 窄接口，因此可以在
 from __future__ import annotations
 
 import ipaddress
+import re
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
-from ..anki.compact_diagnostics import stable_code
+from .. import __version__
+from ..error_catalog import BY_CODE, DETAIL_REASONS, describe, failure_code, lookup, snapshot_reason
 
 
 _STATUS_ORDER = (
@@ -35,54 +38,17 @@ _STATUS_LABELS = {
     "abandoned": "已放弃",
 }
 
-_ERROR_LABELS = {
-    "catalog_unavailable": "牌组目录暂不可用。",
-    "context_unavailable": "Anki 当前状态不可用，请稍后刷新。",
-    "deck_name_invalid": "发现无法识别的牌组层级。",
-    "deck_not_found": "所选牌组已不存在，请刷新目录。",
-    "duplicate_catalog": "牌组目录刷新已在进行中。",
-    "duplicate_preflight": "相同的范围预检已在进行中。",
-    "duplicate_scope": "相同的快照范围已在准备中。",
-    "invalid_pair_request": "设备配对信息无效。",
-    "invalid_or_expired_pairing_code": "配对码无效或已过期。",
-    "pairing_failed": "设备配对失败，请稍后重试。",
-    "pairing_rate_limited": "配对尝试过于频繁，请稍后重试。",
-    "pairing_unavailable": "暂时无法生成配对码。",
-    "runtime_stopped": "InkCards 服务当前未运行。",
-    "scope_invalid": "牌组选择无效，请重新选择。",
-    "scope_required": "请先选择至少一个牌组。",
-    "sync_policy_corrupt": "排除设置损坏，已阻断同步；请修复电脑端排除设置后重试。",
-    "sync_policy_invalid": "排除设置无效，请刷新牌组目录后重试。",
-    "sync_policy_unavailable": "排除设置暂不可用，已阻断同步；请检查电脑端服务。",
-    "sync_policy_save_failed": "排除设置未保存，已保留原值；请检查电脑端存储后重试。",
-    "snapshot_refresh_scope_changed": "同步准备期间范围已变化，设备原卡库保留；请重新同步。",
-    "scope_too_large": "牌组选择数量超过上限，请减少牌组数量。",
-    "artifact_file_count_limit": "同步数据超过 8192 个分包，请减少所选牌组后重试。",
-    "snapshot_limit_exceeded": "所选牌组超过当前快照卡片上限。",
-    "source_scan_too_large": "源 Anki 库超过安全扫描预算；排除牌组无法缩小源库扫描范围。请减少源库卡片量或更新支持版本。",
-    "snapshot_content_unsupported": "部分牌组内容暂不支持同步，请查看受影响牌组并排除后重试。",
-    "snapshot_unpageable": "所选范围无法生成可下载快照。",
-    "unsupported_anki_build": "当前 Anki 版本不受支持。",
-    "adopted_source_missing": "尚未导入已批准的恢复来源，请先在电脑端导入。",
-    "adopted_source_ambiguous": "发现多个恢复来源，请先核对唯一目标会话。",
-    "legacy_source_invalid": "恢复来源无效，请核验电脑端文件。",
-    "legacy_source_binding_mismatch": "恢复来源与原评分记录不符，已阻止恢复。",
-    "adopted_prestate_conflict": "卡片或复习历史已变化，已阻止恢复，请重新核验。",
-    "reviewer_owns_collection": "请退出复习页面后再恢复。",
-    "device_already_bound": "此名额已绑定设备；请先允许重新绑定。",
-    "device_not_found": "所选设备已不存在，请刷新列表。",
-    "unknown_device_slot": "所选设备已不存在，请刷新列表。",
-    "invalid_device_slot": "所选设备无效，请刷新列表后重选。",
-    "device_revoked": "此设备已移除，请重新添加。",
-    "device_identity_conflict": "此设备已有记录，请选择原设备并允许重新绑定。",
-    "rebind_required": "请先选中原设备并允许重新绑定。",
-    "pairing_in_progress": "此设备仍有待确认配对，可重置配对码后重新操作。",
-    "invalid_device_name": "设备名称无效，请使用 1 至 128 个可见字符。",
-    "storage_busy": "设备存储正忙，请稍后重试。",
-    "sqlite_error": "电脑端存储出错，请查看 Anki 插件日志。",
-    "sqlite_busy_timeout": "电脑端存储正忙，请稍后重试。",
-    "snapshot_prepare_failed": "电脑端准备失败，请查看 Anki 插件日志。",
-    "snapshot_not_prepared": "电脑正在后台准备同步数据，请稍后重试。",
+# 请求路径只用于选择阶段。用户反馈不带地址、设备 ID、卡片或本地牌组名。
+_SYNC_PHASES = {
+    "/v2/reviews": "上传评分", "/v3/reviews/compact": "上传评分",
+    "/v2/receipts": "核对收据", "/v3/receipts/compact": "核对收据",
+    "/v2/sync/status": "Anki 写回",
+    "/v2/pull/refresh": "准备卡片",
+    "/v2/pull/open": "开始下载", "/v2/artifacts/open": "开始下载",
+    "/v2/artifacts/manifest": "下载目录", "/v2/artifacts/present": "核对文件",
+    "/v2/artifacts/file": "下载文件", "/v2/artifacts/batch": "下载文件",
+    "/v2/pull/page": "下载卡片", "/v2/artifacts/status": "核对传输",
+    "/v2/artifacts/commit": "提交同步", "/v2/pull/commit": "提交同步",
 }
 
 _SERVICE_LABELS = {
@@ -348,6 +314,8 @@ class SyncOverview:
     service_running: bool
     paired_device_count: int
     has_sync_status: bool
+    recent_detail: str = ""
+    support_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -386,6 +354,9 @@ class ViewState:
     sync_policy_available: bool = False
     sync_policy_message: str = ""
     sync_policy_error: str = ""
+    devices_loaded: bool = False
+    catalog_error: str = ""
+    catalog_loading: bool = False
     sync_overview: SyncOverview = field(
         default_factory=lambda: SyncOverview(
             headline="服务状态未知",
@@ -465,27 +436,66 @@ def _sync_stage_text(stage: Any) -> str:
     }.get(stage.lower(), "")
 
 
-def _sync_error_text(value: Any) -> str:
+def _sync_error_summary(value: Any, sync: Mapping[str, Any]) -> str:
     error = _mapping(value)
-    code = error.get("code")
+    code = value if isinstance(value, str) else error.get("code")
+    issue = lookup(code, error.get("reason"))
+    path = sync.get("request_path")
+    stage = _SYNC_PHASES.get(path) if isinstance(path, str) else None
+    local_step = sync.get("local_step")
+    if not stage and isinstance(local_step, str):
+        stage = {"startup": "启动插件", "status": "读取服务状态", "devices": "读取设备列表",
+                 "catalog": "读取牌组目录", "apply": "写回 Anki",
+                 "timezone": "检查电脑时区"}.get(local_step)
+    status = sync.get("http_status")
+    parts = [f"[{issue.ref}]"]
+    if stage:
+        parts.append(stage)
+    if type(status) is int and 400 <= status <= 599:
+        parts.append(f"HTTP {status}")
+    return " · ".join(parts)
+
+
+def _support_text(raw: Mapping[str, Any], value: Any, sync: Mapping[str, Any]) -> str:
+    """剪贴板只写入固定字段；不复制可能含牌组名或系统异常的界面文案。"""
+    versions = [f"墨卡 Anki 插件 {__version__}"]
+    platform = {"win32": "Windows", "darwin": "macOS", "linux": "Linux"}.get(sys.platform)
+    if platform:
+        versions.append(platform)
+    anki = _mapping(raw.get("compact_application_capability")).get("native_version")
+    if isinstance(anki, str) and re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){2}", anki):
+        versions.append(f"Anki {anki}")
+    lines = [" · ".join(versions), _sync_error_summary(value, sync)]
+    error = _mapping(value)
+    code = value if isinstance(value, str) else error.get("code")
+    if isinstance(code, str) and code in BY_CODE:
+        reason = snapshot_reason(code, error.get("reason"))
+        lines.append(f"{code} / {reason}" if reason else code)
+    return "\n".join(lines)
+
+
+def _sync_error_text(value: Any, sync: Mapping[str, Any]) -> str:
+    error = _mapping(value)
+    code = value if isinstance(value, str) else error.get("code")
+    issue = lookup(code, error.get("reason"))
+    text = _sync_error_summary(value, sync) + "  " + issue.message
+    if (code not in ("snapshot_content_unsupported", "scheduler_mixed_preset_unsupported")
+            or issue.ref in {"F01", "F02", "F03"}):
+        return text
+    decks = error.get("decks")
+    if isinstance(decks, (tuple, list)):
+        names = [" ".join(name.split())[:64] for name in decks[:3] if isinstance(name, str)]
+        if names:
+            return text + "\n涉及牌组：" + "、".join(names)
+    if code != "snapshot_content_unsupported":
+        return text
+    # 兼容旧版本机状态的固定格式。其余 message（包括设备响应）一律忽略。
     message = error.get("message")
-    if code == "scope_too_large":
-        return "本次实际参与同步的卡片超过 32,768 张，请排除一些牌组后重试。"
-    if code == "snapshot_content_unsupported":
-        # runtime 为此稳定错误码生成限长的牌组名称提示；卡片正文不会进入此字段。
-        if isinstance(message, str):
-            cleaned = " ".join(
-                "".join(char for char in message if ord(char) >= 0x20 and ord(char) != 0x7F)
-                .split()
-            )
-            if cleaned:
-                return cleaned[:240]
-        return "部分牌组内容暂不支持同步，请查看受影响牌组并排除后重试。"
-    if isinstance(code, str):
-        return _ERROR_LABELS.get(code, "同步遇到问题，请在设备端查看状态。")
-    if isinstance(value, str):
-        return _ERROR_LABELS.get(value, "同步遇到问题，请在设备端查看状态。")
-    return "同步遇到问题，请在设备端查看状态。"
+    if isinstance(message, str) and "reason" not in error:
+        match = re.fullmatch(r"牌组 ([\w :.-]{1,64})包含暂不支持的内容。", message)
+        if match:
+            return text + "\n涉及牌组：" + match[1]
+    return text
 
 
 def device_version_message(notice: Optional[str]) -> str:
@@ -501,6 +511,7 @@ def build_sync_overview(
     devices: Sequence[DeviceItem],
     *,
     devices_loaded: bool,
+    load_errors: Optional[Mapping[str, str]] = None,
 ) -> SyncOverview:
     """只展示 runtime 明确报告的同步结果，不从快照或心跳推断完成/在线。"""
 
@@ -515,13 +526,15 @@ def build_sync_overview(
     sync = _mapping(sync_value)
     has_sync_status = isinstance(sync_value, Mapping)
 
+    errors = load_errors or {}
     if not service_running:
-        if state in {"stopped", "starting", "stopping"} or raw.get("running") is False:
-            headline = "服务未启用"
-            detail = "InkCards 服务未运行。启动 Anki 后，设备同步服务会启用。"
-        else:
-            headline = "服务状态未知"
-            detail = "暂时无法确认设备同步服务状态。"
+        stopped = state in {"stopped", "starting", "stopping"} or raw.get("running") is False
+        headline = "服务未启用" if stopped else "服务状态未知"
+        if errors.get("startup"):
+            headline = "插件启动失败"
+        phase = "startup" if errors.get("startup") else "status"
+        code = errors.get(phase, "runtime_stopped")
+        detail = describe(code)
         return SyncOverview(
             headline,
             detail,
@@ -531,11 +544,23 @@ def build_sync_overview(
             False,
             len(paired),
             has_sync_status,
+            support_text=_support_text(raw, code, {"local_step": phase}),
         )
 
+    sync_state = sync.get("state")
+    sync_state = sync_state.lower() if isinstance(sync_state, str) else ""
+    active = sync_state in {"running", "syncing", "in_progress", "active"}
+    failed = sync_state in {"failed", "error", "blocked", "rejected"}
+    refresh = sync.get("request_path") == "/v2/pull/refresh"
+    preparation = _mapping(raw.get("preparation"))
+    prepared_state = preparation.get("state")
+    recent_detail = _sync_error_summary(sync.get("error"), sync) if failed else ""
+    support = _support_text(raw, sync.get("error"), sync) if failed else ""
     if not devices_loaded:
         headline = "设备状态未知"
-        detail = "服务已启动，但暂时无法读取设备列表。"
+        code = errors.get("devices", "device_management_unavailable")
+        detail = describe(code)
+        support = _support_text(raw, code, {"local_step": "devices"})
     elif not paired:
         if any(item.status_key == "pending" for item in devices):
             headline = "等待设备完成配对"
@@ -547,10 +572,8 @@ def build_sync_overview(
         headline = "已就绪 · 等待设备发起同步"
         detail = "在 X4 上点击「同步」即可；Anki 需要保持打开。"
     else:
-        sync_state = sync.get("state")
-        sync_state = sync_state.lower() if isinstance(sync_state, str) else ""
         stage_text = _sync_stage_text(sync.get("stage"))
-        if sync_state in {"running", "syncing", "in_progress", "active"}:
+        if active:
             headline = "正在同步"
             detail = stage_text or "设备同步正在进行。"
         elif sync_state in {"completed", "complete", "succeeded", "success", "finished"}:
@@ -564,9 +587,9 @@ def build_sync_overview(
                 if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
                     counts.append(f"{label} {count} {unit}")
             detail = " · ".join(counts) or stage_text or "最近一次设备同步已完成。"
-        elif sync_state in {"failed", "error", "blocked", "rejected"}:
+        elif failed:
             headline = "最近同步未完成"
-            detail = _sync_error_text(sync.get("error"))
+            detail = _sync_error_text(sync.get("error"), sync)
         elif sync_state in {"waiting", "waiting_device", "idle", "ready"}:
             headline = "已就绪 · 等待设备发起同步"
             detail = stage_text or "在 X4 上点击「同步」即可；Anki 需要保持打开。"
@@ -574,10 +597,18 @@ def build_sync_overview(
             headline = "同步状态未知"
             detail = "服务已启动，但 runtime 没有提供可识别的同步状态。"
 
-    preparation = _mapping(raw.get("preparation"))
-    # 背景准备与设备传输分别展示，不把旧的“同步完成”误报为新版已就绪。
-    if paired and (sync.get("stage") == "preparing" or sync.get("state") not in {"active", "running", "syncing"}):
-        prepared_state = preparation.get("state")
+    # 准备成功只能解除准备问题。传输、写回、策略失败在下次设备操作前保持可见。
+    last_error = _mapping(sync.get("error"))
+    prep_code = _mapping(preparation.get("error")).get("code") or preparation.get("error_code")
+    last_code = last_error.get("code")
+    refresh_failure = refresh and isinstance(last_code, str) and (
+        last_code in DETAIL_REASONS
+        or last_code in (prep_code, "snapshot_refresh_failed", "snapshot_job_failed", "snapshot_not_prepared")
+    )
+    # 当前准备问题可能在上次同步后才出现。仅为同一个原因显示当时的 HTTP 结果。
+    last_issue = lookup(last_code, last_error.get("reason")) if failed and refresh else None
+    can_show_preparation = (not active or sync.get("stage") == "preparing") and (not failed or refresh_failure)
+    if devices_loaded and paired and can_show_preparation:
         if prepared_state == "idle" and sync.get("state") in {None, "idle", "completed"}:
             headline = "等待设备发起同步"
             detail = "尚未开始准备卡片。若设备连接超时，请核对电脑地址和 Wi-Fi。"
@@ -610,7 +641,43 @@ def build_sync_overview(
             detail = "图片和传输包已在电脑端生成，设备同步时直接领取。"
         elif prepared_state == "failed":
             headline = "同步数据准备失败"
-            detail = _sync_error_text({"code": preparation.get("error_code") or "snapshot_prepare_failed"})
+            failure = preparation.get("error") or {"code": preparation.get("error_code") or "snapshot_prepare_failed"}
+            current = _mapping(failure)
+            same = last_issue == lookup(current.get("code"), current.get("reason"))
+            context = sync if same else {"request_path": "/v2/pull/refresh"}
+            detail = _sync_error_text(failure, context)
+            support = _support_text(raw, failure, context)
+
+    issue = raw.get("fsrs_issue")
+    if devices_loaded and (not failed or refresh_failure) and issue in ("fsrs_disabled", "fsrs_status_unavailable",
+                                           "fsrs_short_term_with_steps_device_unsupported"):
+        headline = "请检查 Anki 的 FSRS 设置"
+        context = sync if last_issue == lookup(issue) else {}
+        detail = _sync_error_text(issue, context)
+        support = _support_text(raw, context.get("error") or issue, context)
+
+    zone = raw.get("timezone_issue")
+    if (devices_loaded and not support and not active and not failed
+            and zone in ("system_timezone_missing", "system_timezone_unsupported")):
+        headline = "离线学习前请检查电脑时区"
+        context = {"local_step": "timezone"}
+        detail = _sync_error_text(zone, context)
+        support = _support_text(raw, zone, context)
+
+    # 设备收到持久化收据不代表 Anki 已完成写回。准备下一轮快照不能抹掉这条警告。
+    writeback = raw.get("writeback_issue")
+    if devices_loaded and isinstance(writeback, str) and writeback in BY_CODE:
+        headline = "评分已接收 · 写回未确认"
+        context = {"local_step": "apply"}
+        detail = _sync_error_text(writeback, context)
+        support = _support_text(raw, writeback, context)
+
+    if errors.get("catalog") and devices_loaded and not support:
+        # 正在传输时保留进度。目录区独立显示读取错误，仍可复制和重读。
+        if not active:
+            headline = "牌组目录读取失败"
+            detail = describe(errors["catalog"])
+        support = _support_text(raw, errors["catalog"], {"local_step": "catalog"})
 
     if not has_sync_status:
         recent_text = "暂无同步记录"
@@ -648,6 +715,8 @@ def build_sync_overview(
         service_running=True,
         paired_device_count=len(paired),
         has_sync_status=has_sync_status,
+        recent_detail=recent_detail,
+        support_text=support,
     )
 
 
@@ -746,13 +815,24 @@ def build_status_view(
     )
 
 
-def safe_error_message(error: Any) -> str:
+def safe_error_message(error: Any, *, fallback: str = "") -> str:
     """只按稳定错误码映射文案，绝不把异常原文/token/raw payload 放入 UI。"""
 
-    code = getattr(error, "code", None)
-    if not isinstance(code, str):
+    code = failure_code(error, fallback)
+    if not code:
         return "操作失败，请稍后重试。"
-    return _ERROR_LABELS.get(code, "操作失败，请稍后重试。")
+    # 手动预检限制所选牌组数量，默认同步则限制实际参与的卡片数量。
+    if code == "scope_too_large":
+        code = "catalog_too_large"
+    return describe(code, getattr(error, "reason", None))
+
+
+_JOB_FAILURES = {
+    "catalog": "catalog_read_failed",
+    "preflight": "count_read_failed",
+    "snapshot": "snapshot_job_failed",
+    "recovery": "recovery_not_proven",
+}
 
 
 class InkCardsPresenter:
@@ -763,10 +843,14 @@ class InkCardsPresenter:
         runtime_provider: Callable[[], Any],
         *,
         config_writer: Optional[Callable[[bool], Any]] = None,
+        startup_error_provider: Optional[Callable[[], Optional[str]]] = None,
     ) -> None:
         if not callable(runtime_provider):
             raise TypeError("runtime_provider must be callable")
         self._runtime_provider = runtime_provider
+        self._startup_error_provider = startup_error_provider
+        # 状态轮询和目录作业独立。读到一份状态不能清除尚未恢复的目录错误。
+        self._load_errors: Dict[str, str] = {}
         self._config_writer = config_writer
         self._raw_status: Mapping[str, Any] = {}
         self._status_available = False
@@ -841,11 +925,16 @@ class InkCardsPresenter:
         self._closed = False
 
     def refresh_status(self) -> ViewState:
+        self._load_errors.pop("startup", None)
+        self._load_errors.pop("status", None)
         runtime = self._runtime()
         if runtime is None:
             self._raw_status = {}
             self._status_available = False
-            self._error_message = "请先打开 Anki profile。"
+            code = self._startup_error_provider() if self._startup_error_provider else None
+            if isinstance(code, str) and code in BY_CODE:
+                self._load_errors["startup"] = code
+            self._error_message = describe(self._load_errors.get("startup", "profile_not_ready"))
             return self.view()
         try:
             reader = getattr(runtime, "get_status", None)
@@ -854,7 +943,7 @@ class InkCardsPresenter:
             if not callable(reader):
                 self._raw_status = {}
                 self._status_available = False
-                self._error_message = "InkCards 状态暂不可用。"
+                self._error_message = describe("runtime_stopped")
                 return self.view()
             value = reader()
             self._raw_status = value if isinstance(value, Mapping) else {}
@@ -864,7 +953,8 @@ class InkCardsPresenter:
         except Exception as error:
             self._raw_status = {}
             self._status_available = False
-            self._error_message = safe_error_message(error)
+            self._load_errors["status"] = failure_code(error, "runtime_stopped")
+            self._error_message = describe(self._load_errors["status"])
         return self.view()
 
     def refresh(self) -> ViewState:
@@ -881,7 +971,7 @@ class InkCardsPresenter:
         reader = getattr(runtime, "get_sync_policy", None) if runtime is not None else None
         if not callable(reader):
             self._policy_loaded = False
-            self._policy_error = "排除设置暂不可用，当前按全部牌组显示。"
+            self._policy_error = describe("sync_policy_unavailable") + "当前按全部牌组显示。"
             self._policy_message = ""
             return self.view()
         try:
@@ -906,9 +996,9 @@ class InkCardsPresenter:
         except Exception as error:
             self._policy_loaded = False
             self._policy_error = (
-                "排除设置响应无效，无法确认当前保存状态。"
+                describe("sync_policy_invalid")
                 if isinstance(error, ValueError)
-                else safe_error_message(error)
+                else safe_error_message(error, fallback="sync_policy_unavailable")
             )
             self._policy_message = ""
         return self.view()
@@ -998,12 +1088,12 @@ class InkCardsPresenter:
         selected = str(deck_id) if deck_id is not None else ""
         if not selected or selected not in {item.deck_id for item in self.deck_items}:
             self._policy_message = ""
-            self._policy_error = "牌组目录已变化，请刷新后重试。"
+            self._policy_error = describe("deck_not_found")
             return False
         if not self._policy_loaded:
             self._policy_message = ""
             if not self._policy_error:
-                self._policy_error = "排除设置暂不可用，无法确认已保存状态。"
+                self._policy_error = describe("sync_policy_unavailable")
             return False
         if not excluded and any(
             parent in set(self._excluded_deck_ids)
@@ -1029,7 +1119,7 @@ class InkCardsPresenter:
         writer = getattr(runtime, "set_excluded_decks", None) if runtime is not None else None
         if not callable(writer):
             self._policy_message = ""
-            self._policy_error = "排除设置暂不可用，无法保存更改。"
+            self._policy_error = describe("sync_policy_save_failed")
             return False
         try:
             value = writer(list(candidate))
@@ -1056,21 +1146,23 @@ class InkCardsPresenter:
             self._excluded_deck_ids = previous
             self._policy_message = ""
             self._policy_error = (
-                "排除设置保存响应无效，已恢复到上次确认的状态。"
+                describe("sync_policy_save_failed")
                 if isinstance(error, ValueError)
-                else safe_error_message(error)
+                else safe_error_message(error, fallback="sync_policy_save_failed")
             )
             return False
 
     def _request_job(self, kind: str, request: Callable[[Any], Any]) -> Any:
         runtime = self._runtime()
         if runtime is None:
-            self._error_message = "请先打开 Anki profile。"
+            self._error_message = describe("profile_not_ready")
             return None
         try:
             job = request(runtime)
         except Exception as error:
-            self._error_message = safe_error_message(error)
+            if kind == "catalog":
+                self._load_errors["catalog"] = failure_code(error, "catalog_read_failed")
+            self._error_message = safe_error_message(error, fallback=_JOB_FAILURES.get(kind, "unknown"))
             return None
         self._jobs[kind] = job
         self._handled_jobs.discard(str(getattr(job, "job_id", id(job))))
@@ -1111,7 +1203,7 @@ class InkCardsPresenter:
 
     def request_preflight(self) -> Any:
         if not self._selected_ids:
-            self._error_message = _ERROR_LABELS["scope_required"]
+            self._error_message = describe("scope_required")
             return None
         selected = self._selected_ids
         self._preflight = None
@@ -1141,17 +1233,22 @@ class InkCardsPresenter:
             self._devices_loaded = False
             self._selected_slot_id = None
             if runtime is not None:
-                self._error_message = "设备管理暂不可用，请刷新或重启 InkCards。"
+                self._load_errors["devices"] = "device_management_unavailable"
+                self._error_message = describe("device_management_unavailable")
             return self.view()
         try:
             raw_devices = reader(include_revoked=self._show_removed)
+            if not isinstance(raw_devices, (list, tuple)):
+                raise ValueError("invalid device list")
         except Exception as error:
             self._devices = ()
             self._devices_loaded = False
             self._selected_slot_id = None
-            self._error_message = safe_error_message(error)
+            self._load_errors["devices"] = failure_code(error, "device_management_unavailable")
+            self._error_message = describe(self._load_errors["devices"])
             return self.view()
-        entries = raw_devices if isinstance(raw_devices, (list, tuple)) else ()
+        self._load_errors.pop("devices", None)
+        entries = raw_devices
         self._devices_loaded = True
         devices = tuple(
             item
@@ -1193,12 +1290,12 @@ class InkCardsPresenter:
     def _device_runtime(self, method_name: str) -> Any:
         runtime = self._runtime()
         if runtime is None:
-            self._error_message = "请先打开 Anki profile。"
+            self._error_message = describe("profile_not_ready")
             return None
         if self._closed:
             return None
         if not callable(getattr(runtime, method_name, None)):
-            self._error_message = "设备管理暂不可用，请刷新或重启 InkCards。"
+            self._error_message = describe("device_management_unavailable")
             return None
         return runtime
 
@@ -1213,7 +1310,7 @@ class InkCardsPresenter:
         self._config_message = ""
         selected = name.strip() if isinstance(name, str) else ""
         if not is_valid_device_name(selected):
-            self._error_message = "设备名称无效，请使用 1 至 128 个可见字符。"
+            self._error_message = describe("invalid_device_name")
             return None
         runtime = self._device_runtime("add_device")
         if runtime is None:
@@ -1221,13 +1318,13 @@ class InkCardsPresenter:
         try:
             result = _mapping(runtime.add_device(selected))
         except Exception as error:
-            self._error_message = safe_error_message(error)
+            self._error_message = safe_error_message(error, fallback="pairing_unavailable")
             return None
         code = self._format_pairing_code(result.get("code"))
         slot_id = result.get("slot_id")
         if code is None or not isinstance(slot_id, str) or not slot_id:
-            self._error_message = "添加设备响应无效，请刷新列表后重置配对码。"
             self.refresh_devices()
+            self._error_message = describe("pairing_unavailable")
             return None
         self._error_message = ""
         self._config_message = "设备已添加。"
@@ -1254,7 +1351,7 @@ class InkCardsPresenter:
         try:
             runtime.allow_rebind(selected.slot_id)
         except Exception as error:
-            self._error_message = safe_error_message(error)
+            self._error_message = safe_error_message(error, fallback="device_management_unavailable")
             return False
         self._error_message = ""
         self._config_message = "已允许此名额重新绑定。"
@@ -1277,11 +1374,11 @@ class InkCardsPresenter:
         try:
             result = _mapping(runtime.reset_pairing_code(selected.slot_id))
         except Exception as error:
-            self._error_message = safe_error_message(error)
+            self._error_message = safe_error_message(error, fallback="pairing_unavailable")
             return None
         code = self._format_pairing_code(result.get("code"))
         if code is None:
-            self._error_message = "重置配对码响应无效，请重试。"
+            self._error_message = describe("pairing_unavailable")
             return None
         self._error_message = ""
         self._config_message = "配对码已重置，旧码已失效。"
@@ -1305,7 +1402,7 @@ class InkCardsPresenter:
         try:
             runtime.remove_device(selected.slot_id)
         except Exception as error:
-            self._error_message = safe_error_message(error)
+            self._error_message = safe_error_message(error, fallback="device_management_unavailable")
             return False
         self._error_message = ""
         self._config_message = "设备已移除，连接凭据已撤销，历史记录保留。"
@@ -1325,7 +1422,7 @@ class InkCardsPresenter:
             return False
         renamed = name.strip() if isinstance(name, str) else ""
         if not is_valid_device_name(renamed):
-            self._error_message = "设备名称无效，请使用 1 至 128 个可见字符。"
+            self._error_message = describe("invalid_device_name")
             return False
         runtime = self._device_runtime("rename_device")
         if runtime is None:
@@ -1333,7 +1430,7 @@ class InkCardsPresenter:
         try:
             runtime.rename_device(selected.slot_id, renamed)
         except Exception as error:
-            self._error_message = safe_error_message(error)
+            self._error_message = safe_error_message(error, fallback="device_management_unavailable")
             return False
         self._error_message = ""
         self._config_message = "设备名称已更新。"
@@ -1342,12 +1439,12 @@ class InkCardsPresenter:
 
     def set_lan_enabled(self, enabled: bool) -> bool:
         if self._config_writer is None:
-            self._error_message = "当前环境不支持写入局域网配置。"
+            self._error_message = describe("config_write_failed")
             return False
         try:
             self._config_writer(bool(enabled))
-        except Exception:
-            self._error_message = "局域网配置写入失败，当前运行服务未改变。"
+        except Exception as error:
+            self._error_message = safe_error_message(error, fallback="config_write_failed")
             return False
         self._config_message = (
             "已写入局域网监听配置；请重启 Anki 后生效。"
@@ -1381,24 +1478,25 @@ class InkCardsPresenter:
                 self._recovery_message = "已批准评分恢复完成。"
             elif state == "idle":
                 self._recovery_message = "已批准评分均已有终态，无需再次评分。"
-            elif state == "unknown":
-                self._recovery_message = "恢复结果尚未确定，请保留原记录并核验。"
             elif state == "canceled":
                 self._recovery_message = "恢复作业已取消，请核验当前状态。"
             else:
                 reader = getattr(job, "to_dict", None)
                 details = _mapping(reader()) if callable(reader) else {}
-                self._recovery_message = _ERROR_LABELS.get(details.get("reason"), "恢复被阻止，请核验来源或当前 Anki 状态。")
-            reader = getattr(job, "to_dict", None)
-            details = _mapping(reader()) if callable(reader) else {}
-            reason = stable_code(details.get("reason"))
-            if reason:
-                self._recovery_message += f" 原因：{reason}"
+                reason = details.get("reason")
+                known = isinstance(reason, str) and reason in BY_CODE
+                if state == "unknown":
+                    self._recovery_message = describe("application_unknown")
+                else:
+                    self._recovery_message = describe(reason if known else "recovery_not_proven")
+                if known:
+                    self._recovery_message += f"（{reason}）"
             self.refresh_status()
             return
         if state in {"published", "completed"}:
             result = getattr(job, "result", None)
             if kind == "catalog":
+                self._load_errors.pop("catalog", None)
                 self._catalog = result
                 available = {item.deck_id for item in self.deck_items}
                 selected = tuple(item for item in self._selected_ids if item in available)
@@ -1422,8 +1520,10 @@ class InkCardsPresenter:
             self.refresh_status()
         elif state == "failed":
             error = getattr(job, "error", None)
-            message = safe_error_message(error)
-            if kind == "preflight":
+            message = safe_error_message(error, fallback=_JOB_FAILURES.get(kind, "unknown"))
+            if kind == "catalog":
+                self._load_errors["catalog"] = failure_code(error, "catalog_read_failed")
+            elif kind == "preflight":
                 self._preflight_message = "预检失败。"
             elif kind == "snapshot":
                 self._snapshot_message = "快照准备失败。"
@@ -1434,6 +1534,8 @@ class InkCardsPresenter:
             elif kind == "snapshot":
                 self._snapshot_message = "快照准备已取消。"
         elif state == "stale_result_dropped":
+            if kind == "catalog":
+                self._load_errors["catalog"] = "catalog_read_failed"
             self._error_message = "任务结果已过期，请刷新后重试。"
 
     def poll(self) -> ViewState:
@@ -1540,6 +1642,7 @@ class InkCardsPresenter:
             self._raw_status,
             self._devices,
             devices_loaded=self._devices_loaded and self._status_available,
+            load_errors=self._load_errors,
         )
         return ViewState(
             status=status,
@@ -1561,6 +1664,9 @@ class InkCardsPresenter:
             sync_policy_available=self._policy_loaded,
             sync_policy_message=self._policy_message,
             sync_policy_error=self._policy_error,
+            devices_loaded=self._devices_loaded and self._status_available,
+            catalog_error=describe(self._load_errors["catalog"]) if "catalog" in self._load_errors else "",
+            catalog_loading="catalog" in self._jobs and not _job_is_final(self._jobs["catalog"]),
             sync_overview=overview,
         )
 

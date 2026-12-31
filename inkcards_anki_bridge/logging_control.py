@@ -15,6 +15,8 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, TextIO
 
+from .error_catalog import BY_CODE, failure_code, lookup
+
 
 LOG_LEVELS = {
     "off": logging.CRITICAL + 1,
@@ -174,6 +176,11 @@ class _SafeJsonFormatter(logging.Formatter):
                     "status", "error_code", "code", "reason", "state"
                 }:
                     data[key] = value
+        code = data.get("error_code") or data.get("code")
+        if code in BY_CODE:
+            data["support_id"] = lookup(code, data.get("reason")).ref
+        elif data.get("reason") in BY_CODE:
+            data["support_id"] = lookup(data["reason"]).ref
         return json.dumps(data, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
 
@@ -367,7 +374,7 @@ class AddonLogger:
             fields: dict[str, Any] = {
                 "stage": stage,
                 "exception_type": exception_type,
-                "code": getattr(error, "code", None),
+                "code": failure_code(error, "startup_failed" if stage == "startup" else "unknown"),
             }
             if self.enabled("debug"):
                 fields["traceback"] = self._redacted_traceback(error)

@@ -319,6 +319,21 @@ class CompactJobTests(unittest.TestCase):
         self.assertEqual(self.source.current, OperationContext("profile-b", 2, "epoch-b"))
         self.assertIs(outcome.value, result)
 
+    def test_writeback_issue_keeps_registered_cause_until_same_session_recovers(self):
+        self.results = [CompactJobError("snapshot_timezone_missing", "private")]
+        job = self.manager.request("device-a", "session-a")
+        self.host.finish_next(object())
+        self.assertEqual(job.state, CompactJobState.UNKNOWN)
+        self.assertEqual(self.manager.writeback_issue(), "snapshot_timezone_missing")
+        self.assertEqual(self.host.pending, [])
+        for session in ("session-b", "session-a"):
+            self.results = [self.result("idle")]
+            self.manager.request("device-a", session)
+            self.host.finish_next(object())
+            if session == "session-b":
+                self.assertEqual(self.manager.writeback_issue(), "snapshot_timezone_missing")
+        self.assertIsNone(self.manager.writeback_issue())
+
     def test_exception_after_operation_start_is_unknown_and_does_not_retry(self) -> None:
         self.results = [RuntimeError("failure after the service began")]
         job = self.manager.request("device-a", "session-a")
@@ -328,6 +343,7 @@ class CompactJobTests(unittest.TestCase):
         self.assertTrue(outcome.executed)
         self.assertEqual(job.state, CompactJobState.UNKNOWN)
         self.assertEqual(job.to_dict()["reason"], "collection_operation_failed_after_start")
+        self.assertEqual(self.manager.writeback_issue(), "collection_operation_failed_after_start")
         self.assertEqual(len(self.applied_calls), 1)
         self.assertEqual(self.host.pending, [])
 

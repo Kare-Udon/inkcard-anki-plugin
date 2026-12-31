@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from ..error_catalog import BY_CODE
 from ..logging_control import AddonLogger
 
 
@@ -93,6 +94,9 @@ class CompactDiagnostics:
         }
         if exception is not None:
             fields["exception"] = exception
+            # 保留作业终态的原始 reason，单列已验证的业务原因，供日志生成同一短码。
+            if reason == "collection_operation_failed_after_start" and exception.get("code") in BY_CODE:
+                fields["code"] = exception["code"]
         self.logger.emit(level, "compact", "terminal", **fields)
 
 

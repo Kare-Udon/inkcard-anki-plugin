@@ -11,6 +11,7 @@ import uuid
 from collections import defaultdict
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from ..error_catalog import snapshot_reason
 from ..storage import ProfileStore, StorageValidationError
 from ..sync_cache import SyncCache
 from .snapshots import SnapshotError, SnapshotService
@@ -30,8 +31,18 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 class ArtifactError(Exception):
     """artifact route 的稳定错误。"""
 
-    def __init__(self, code: str, *, status: int = 422, retryable: bool = False) -> None:
+    def __init__(
+        self,
+        code: str,
+        *,
+        status: int = 422,
+        retryable: bool = False,
+        reason: str | None = None,
+        decks: tuple[str, ...] = (),
+    ) -> None:
         self.code = code
+        self.reason = snapshot_reason(code, reason)
+        self.decks = decks
         self.status = status
         self.retryable = retryable
         super().__init__(code)
@@ -146,17 +157,17 @@ class SnapshotFilesService:
         return ArtifactError(code, status=status)
 
     @staticmethod
-    def _step_seconds(values: Any, unit: Any) -> List[float]:
+    def _step_seconds(values: Any, unit: Any, *, reason: str) -> List[float]:
         if not isinstance(values, list) or unit not in (None, "minutes", "seconds"):
-            raise ArtifactError("scheduler_preset_invalid", status=409)
+            raise ArtifactError("scheduler_preset_invalid", status=409, reason=reason)
         multiplier = 60 if unit == "minutes" else 1
         result: List[float] = []
         for value in values:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-                raise ArtifactError("scheduler_preset_invalid", status=409)
+                raise ArtifactError("scheduler_preset_invalid", status=409, reason=reason)
             seconds = value * multiplier
             if seconds < 1 or seconds > 65535 or seconds != math.floor(seconds):
-                raise ArtifactError("scheduler_preset_invalid", status=409)
+                raise ArtifactError("scheduler_preset_invalid", status=409, reason=reason)
             result.append(int(seconds))
         return result
 
@@ -170,7 +181,7 @@ class SnapshotFilesService:
             return value
         if isinstance(value, float) and math.isfinite(value):
             return value
-        raise ArtifactError("scheduler_preset_invalid", status=409)
+        raise ArtifactError("scheduler_preset_invalid", status=409, reason="fsrs_parameters_invalid")
 
     @staticmethod
     def _preset_projection(preset: Mapping[str, Any]) -> Dict[str, Any]:
@@ -179,7 +190,7 @@ class SnapshotFilesService:
             raise ArtifactError("scheduler_preset_unsupported", status=409)
         params = preset.get("fsrs_params")
         if not isinstance(params, Mapping):
-            raise ArtifactError("scheduler_preset_invalid", status=409)
+            raise ArtifactError("scheduler_preset_invalid", status=409, reason="fsrs_parameters_invalid")
         if params.get("parameters") is not None:
             params = params["parameters"]
         elif params.get("params") is not None:
@@ -188,7 +199,7 @@ class SnapshotFilesService:
         if max_interval is None:
             max_interval = 36500
         if not _integer(max_interval) or max_interval < 1:
-            raise ArtifactError("scheduler_preset_invalid", status=409)
+            raise ArtifactError("scheduler_preset_invalid", status=409, reason="maximum_interval_invalid")
         for limit_name in ("new_limit", "review_limit"):
             limit = preset.get(limit_name)
             if limit is not None and (not _integer(limit) or limit < 0):
@@ -198,18 +209,18 @@ class SnapshotFilesService:
             isinstance(retention, bool) or not isinstance(retention, (int, float))
             or not math.isfinite(retention)
         ):
-            raise ArtifactError("scheduler_preset_invalid", status=409)
+            raise ArtifactError("scheduler_preset_invalid", status=409, reason="desired_retention_invalid")
         return {
             "fsrs_params": SnapshotFilesService._numeric_tree(params),
             "desired_retention": retention,
             "learning_steps": SnapshotFilesService._step_seconds(
-                preset.get("learning_steps"), preset.get("learning_steps_unit")
+                preset.get("learning_steps"), preset.get("learning_steps_unit"),
+                reason="learning_steps_unavailable",
             ),
             "relearning_steps": SnapshotFilesService._step_seconds(
-                preset.get("relearning_steps"), preset.get("learning_steps_unit")
+                preset.get("relearning_steps"), preset.get("learning_steps_unit"),
+                reason="relearning_steps_unavailable",
             ),
-            "new_limit": preset.get("new_limit"),
-            "review_limit": preset.get("review_limit"),
             "max_interval_days": max_interval,
         }
 
@@ -283,23 +294,42 @@ class SnapshotFilesService:
             if cards:
                 raise ArtifactError("scheduler_preset_missing", status=409)
             return None
-        limits = (first_deck.get("new_limit"), first_deck.get("review_limit"))
-        for card in cards:
-            deck = decks_by_id.get(card.get("deck_id"))
+        # 每日限额不参与设备排程。老设备只有一对全局限额，沿用原字段并取有卡牌组的
+        # 保守值，避免因卡片排序改变行为。保留每个牌组和预设中的原始值。
+        deck_ids = {card.get("deck_id") for card in cards} or {first_deck.get("deck_id")}
+        limits = {}
+        for deck_id in sorted(deck_ids, key=str):
+            deck = decks_by_id.get(deck_id)
             if deck is None or deck.get("preset_id") not in presets_by_id:
                 raise ArtifactError("scheduler_preset_missing", status=409)
-            if presets_by_id[deck["preset_id"]] != selected:
-                raise ArtifactError("scheduler_mixed_preset_unsupported", status=409)
-            if (deck.get("new_limit"), deck.get("review_limit")) != limits:
-                raise ArtifactError("scheduler_mixed_limits_unsupported", status=409)
+            candidate = presets_by_id[deck["preset_id"]]
+            if candidate != selected:
+                # 只传字段枚举。牌组名称、用户参数和内部 ID 不进入协议。
+                field = next(key for key in selected if candidate[key] != selected[key])
+                raise ArtifactError(
+                    "scheduler_mixed_preset_unsupported",
+                    status=409,
+                    reason="mixed_" + field,
+                    decks=tuple(
+                        item["name"][:64]
+                        for item in (first_deck, deck)
+                        if isinstance(item.get("name"), str)
+                    ),
+                )
+            for name, default in (("new_limit", 20), ("review_limit", 200)):
+                value = deck.get(name)
+                if value is None:
+                    value = default
+                if not _integer(value) or value < 0:
+                    raise ArtifactError("scheduler_preset_invalid", status=409)
+                limits[name] = min(value, limits.get(name, value))
         return {
             "params": selected["fsrs_params"],
             "retention": selected["desired_retention"],
             "learning": selected["learning_steps"],
             "relearning": selected["relearning_steps"],
             "max_interval_days": selected["max_interval_days"],
-            "new_limit": limits[0] if limits[0] is not None else 20,
-            "review_limit": limits[1] if limits[1] is not None else 200,
+            **limits,
             "day": [
                 day.get("review_day"), day.get("day_learning_day"), day.get("day_cutoff_ms"),
                 day.get("first_day_start_ms"), day.get("future_cutoffs_ms", []),
@@ -549,6 +579,27 @@ class SnapshotFilesService:
         }
 
     @staticmethod
+    def _descriptor_pages(
+        files: Sequence[Mapping[str, Any]],
+    ) -> list[tuple[bytes, dict[str, Any]]]:
+        # 与 _json 的紧凑数组格式一致。每个条目只量一次字节，成页时再统一编码和计算摘要。
+        empty = len(_json({"files": []}))
+        pages = []
+        start, size = 0, empty
+        for index, descriptor in enumerate(files):
+            length = len(_json(descriptor))
+            if empty + length > MAX_PAGE_BYTES:
+                raise ArtifactError("artifact_descriptor_too_large", status=413)
+            comma = int(index > start)
+            if size + comma + length > MAX_PAGE_BYTES:
+                pages.append(SnapshotFilesService._descriptor_page(files[start:index]))
+                start, size, comma = index, empty, 0
+            size += comma + length
+        if start < len(files):
+            pages.append(SnapshotFilesService._descriptor_page(files[start:]))
+        return pages
+
+    @staticmethod
     def _image_ids_only(value: Any) -> Any:
         """图片的物理位置属于媒体索引，不属于卡片正文。"""
         if isinstance(value, list):
@@ -756,20 +807,7 @@ class SnapshotFilesService:
             {key: value for key, value in item.items() if key != "_body"}
             for item in files
         ]
-        descriptor_pages: List[Tuple[bytes, Dict[str, Any]]] = []
-        current: List[Mapping[str, Any]] = []
-        for descriptor in public_files:
-            candidate = current + [descriptor]
-            raw, _ = self._descriptor_page(candidate)
-            if len(raw) <= MAX_PAGE_BYTES:
-                current = candidate
-                continue
-            if not current:
-                raise ArtifactError("artifact_descriptor_too_large", status=413)
-            descriptor_pages.append(self._descriptor_page(current))
-            current = [descriptor]
-        if current:
-            descriptor_pages.append(self._descriptor_page(current))
+        descriptor_pages = self._descriptor_pages(public_files)
         names: Dict[str, str] = {}
         for item in files:
             previous = names.setdefault(str(item["name"]), str(item["id"]))

@@ -8,6 +8,8 @@ import re
 import tempfile
 from pathlib import Path
 
+from ..error_catalog import BY_CODE
+
 METHODS = {
     "begin",
     "put_descriptor",
@@ -84,7 +86,7 @@ def validate_report(value):
         or not isinstance(value["app_version"], str)
         or (
             value["app_version"] not in {"0.2.68", "0.2.69", "0.2.70", "0.2.71", "0.2.99", "0.2.100", "0.2.101", "0.2.102"}
-            and not re.fullmatch(r"0\.3\.(?:0|[1-9][0-9]{0,4})", value["app_version"])
+            and not re.fullmatch(r"0\.[34]\.(?:0|[1-9][0-9]{0,4})", value["app_version"])
         )
         or value["status"] not in {"running", "complete", "failed", "cancelled"}
     ):
@@ -132,7 +134,9 @@ def validate_report(value):
         ):
             raise ValueError("flight_kind")
         if "code" in event and (
-            not isinstance(event["code"], str) or event["code"] not in CODES
+            not isinstance(event["code"], str)
+            or (event["code"] not in CODES
+                and not (event["stage"] == "sync_failure" and event["code"] in BY_CODE))
         ):
             raise ValueError("flight_code")
     return value

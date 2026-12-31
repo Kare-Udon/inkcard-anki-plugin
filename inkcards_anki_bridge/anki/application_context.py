@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -15,6 +16,7 @@ from typing import Any, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
+WRITEBACK_TIMEZONE = "Asia/Shanghai"
 SOURCE_SCHEMA = "inkcards.application-context-source.v2"
 BOUND_SCHEMA = "inkcards.application-context.v2"
 _PRE_ANCESTRY_SOURCE_SCHEMA = "inkcards.application-context-source.v1"
@@ -430,6 +432,15 @@ def _timezone_identity() -> tuple[Optional[str], Optional[str]]:
                 pass
             else:
                 return selected, f"TZ={configured}"
+    if sys.platform == "win32":
+        # Anki 随附的 Qt 用系统时区键映射 IANA 名称。不能靠 UTC 偏移猜测地区。
+        try:
+            from PyQt6.QtCore import QTimeZone
+
+            name = bytes(QTimeZone.systemTimeZoneId()).decode("ascii")
+        except (ImportError, RuntimeError, TypeError, ValueError):
+            name = ""
+        return name or None, "Windows QTimeZone.systemTimeZoneId"
     localtime = Path("/etc/localtime")
     try:
         resolved = localtime.resolve(strict=True)
@@ -676,7 +687,7 @@ def capture_collection_context(
         "day_cutoff": "Collection.sched.day_cutoff",
         "creation_time": "Collection.crt",
         "clock_config": "Collection.get_config(rollover/localOffset/creationOffset)",
-        "timezone": "/etc/localtime zoneinfo identity or TZ environment",
+        "timezone": "Windows QTimeZone, /etc/localtime zoneinfo identity or TZ environment",
         "deck_ancestors": "Collection.decks.parents",
         "deck_context": "Collection._backend.get_deck().common",
     }

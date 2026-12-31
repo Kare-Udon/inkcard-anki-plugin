@@ -46,6 +46,9 @@ class FakeDecks:
             raise RuntimeError("catalog failed")
         return list(self.entries)
 
+    def get_deck_configs_for_update(self, deck_id):
+        return {"fsrs": True}
+
     def card_count(self, deck_ids, include_subdecks: bool):
         self.count_calls.append((tuple(deck_ids), include_subdecks))
         self.entered_count.set()

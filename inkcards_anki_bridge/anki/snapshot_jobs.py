@@ -16,6 +16,7 @@ from enum import Enum
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from ..adapter import AnkiAdapterError
+from ..error_catalog import SNAPSHOT_REASONS, failure_code, snapshot_reason
 from .adapter_260801 import (
     DEFAULT_EXPORT_BATCH_SIZE,
     DEFAULT_MAX_SCOPE_CARD_IDS,
@@ -35,15 +36,30 @@ DEFAULT_MAX_DECK_IDS = 4096
 class SnapshotJobError(Exception):
     """可安全返回给后续 UI/HTTP 层的任务错误。"""
 
-    def __init__(self, code: str, message: str, *, status: int = 409) -> None:
+    def __init__(self, code: str, message: str, *, status: int = 409,
+                 reason: str | None = None, decks: tuple[str, ...] = ()) -> None:
         self.code = code
         self.message = message
         self.status = status
+        self.reason = snapshot_reason(code, reason)
+        # 本机面板可显示牌组，不能把这些名称放进协议或日志。
+        self.decks = decks
         super().__init__(message)
 
 
 class SnapshotCaptureDeferred(Exception):
     """卡库正供 Anki 使用，保留设备请求并等下一次调度。"""
+
+
+def snapshot_failure(error: BaseException | None, fallback: str) -> dict[str, Any]:
+    """仅供插件面板使用的有界摘要，不保存异常或其调用栈。"""
+    result = {"code": failure_code(error, fallback)}
+    cause = snapshot_reason(result["code"], getattr(error, "reason", None))
+    if cause:
+        result["reason"] = cause
+    if isinstance(error, SnapshotJobError) and error.decks:
+        result["decks"] = error.decks
+    return result
 
 
 class SnapshotJobState(str, Enum):
@@ -352,13 +368,16 @@ class SnapshotJobManager:
         value: Any = None,
         error: Optional[BaseException] = None,
     ) -> None:
+        publishing = job._state is SnapshotJobState.PUBLISHING
         job._state = state
         job._publication = value
         # 异常的 traceback/链会反向持有完整导出，仅归档稳定摘要。
         job._error = SnapshotJobError(
-            str(getattr(error, "code", "snapshot_job_failed")),
+            failure_code(error, "snapshot_publish_failed" if publishing else "snapshot_job_failed"),
             error.message if isinstance(error, (SnapshotJobError, AnkiAdapterError)) else "快照作业失败",
             status=getattr(error, "status", 409),
+            reason=error.reason if isinstance(error, (SnapshotJobError, AnkiAdapterError)) else None,
+            decks=error.decks if isinstance(error, SnapshotJobError) else (),
         ) if error is not None else None
         # 仅保留发布结果用于轮询，原始完整导出只应活到发布完成。
         job._operation_task = None
@@ -446,7 +465,9 @@ class SnapshotJobManager:
                     "自动同步被不支持内容阻断：" + ", ".join(reasons) +
                     "; 受影响牌组=" + deck_summary +
                     "; 受影响卡片=" + ",".join(affected[:20]) +
-                    "; 受影响卡片数量=" + str(len(affected)), status=409)
+                    "; 受影响卡片数量=" + str(len(affected)), status=409,
+                    reason=next((value for value in SNAPSHOT_REASONS if value in reasons), None),
+                    decks=tuple(str(item.name)[:64] for item in affected_decks[:3]))
             return snapshot
 
         captured = None

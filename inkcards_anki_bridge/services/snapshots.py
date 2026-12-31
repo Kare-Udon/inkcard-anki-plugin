@@ -32,10 +32,12 @@ from ..storage import (
 class SnapshotError(Exception):
     """可安全返回给 device route 的稳定 snapshot 错误。"""
 
-    def __init__(self, code: str, *, status: int = 422, retryable: bool = False) -> None:
+    def __init__(self, code: str, *, status: int = 422, retryable: bool = False,
+                 reason: str | None = None) -> None:
         self.code = code
         self.status = status
         self.retryable = retryable
+        self.reason = reason
         super().__init__(code)
 
     def __str__(self) -> str:

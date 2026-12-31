@@ -23,9 +23,12 @@ from .logging_control import AddonLogger, DEFAULT_LOGGING_POLICY
 from .anki.catalog_jobs import CatalogJob, CatalogJobManager, DeckCatalog, DeckPreflight
 from .anki.compact_jobs import CompactJob, CompactJobManager
 from .anki.operations import OperationContext
-from .anki.snapshot_jobs import SnapshotJob, SnapshotJobError, SnapshotJobManager, SnapshotJobState, make_scope
+from .anki.snapshot_jobs import (
+    SnapshotJob, SnapshotJobError, SnapshotJobManager, SnapshotJobState, make_scope, snapshot_failure,
+)
 from .sync_policy import SyncPolicyStore, SyncPolicyError
 from .services.inbox import InboxService
+from .services.refresh_tokens import RefreshRequest, bound_request, reserve_slot
 from .services.snapshots import PublishedSnapshot, SnapshotError, SnapshotService
 from .services.snapshot_files import SnapshotFilesService
 from .storage import ProfileStore, SCHEMA_VERSION
@@ -110,7 +113,7 @@ class AddonRuntime:
         self._compact_jobs: Optional[CompactJobManager] = None
         self._compact_capability: Dict[str, Any] = {}
         self._refresh_lock = threading.RLock()
-        self._refresh_requests: Dict[str, Dict[str, Any]] = {}
+        self._refresh_requests: dict[str, RefreshRequest] = {}
         self._sync_policy = SyncPolicyStore(self._root, self._profile_id)
         self.device_version_notice: Optional[str] = None
         self._sync_state: Dict[str, Any] = {"stage": "idle", "state": "idle", "error": None}
@@ -561,6 +564,14 @@ class AddonRuntime:
                           excluded_deck_ids=policy["excluded_deck_ids"]).scope_id
 
     def _observe_device_sync(self, stage: str, **details: Any) -> None:
+        # 保留本机知道的详细原因，旧设备仍只收到原协议错误。先读准备状态，避免锁顺序反转。
+        if (stage == "failed" and details.get("request_path") == "/v2/pull/refresh"
+                and self._preparation is not None):
+            failure = self._preparation.status().get("error")
+            received = details.get("error")
+            if (failure and isinstance(received, dict) and failure["code"] == received.get("code")
+                    and received.get("reason", failure.get("reason")) == failure.get("reason")):
+                details["error"] = {**failure, **received}
         with self._lock:
             if stage == "compatibility":
                 self.device_version_notice = details.get("notice")
@@ -580,12 +591,14 @@ class AddonRuntime:
                     details.update(updated_at_ms=timestamp, completed_at_ms=timestamp)
             previous_error = self._sync_state.get("error")
             incoming_error = details.get("error")
-            if (isinstance(previous_error, dict) and isinstance(incoming_error, dict)
+            if (self._sync_state.get("stage") == "preparing"
+                    and isinstance(previous_error, dict) and isinstance(incoming_error, dict)
                     and previous_error.get("code") == incoming_error.get("code")):
                 details["error"] = {**previous_error, **incoming_error}
             self._sync_state = {**self._sync_state, "stage": stage,
                 "state": "completed" if stage == "committed" else "failed" if stage == "failed" else "active",
-                "error": None, "updated_at_ms": int(time.time() * 1000), **details}
+                "error": None, "request_path": None, "http_status": None, "completed_at_ms": None,
+                "updated_at_ms": int(time.time() * 1000), **details}
 
     def can_skip_pull(self, device_id: str, session_id: str, snapshot_id: str) -> bool:
         preparation = self._preparation
@@ -635,23 +648,26 @@ class AddonRuntime:
 
         preparation = self._preparation
         if preparation is not None:
-            return preparation.refresh(device_id=device_id, session_id=session_id,
-                scope_id=scope_id, base_snapshot_id=base_snapshot_id, refresh_token=refresh_token)
+            status, result = preparation.refresh(
+                device_id=device_id, session_id=session_id,
+                scope_id=scope_id, base_snapshot_id=base_snapshot_id, refresh_token=refresh_token,
+            )
+            self._observe_device_sync(
+                "prepared" if status == 200 else "preparing",
+                device_id=device_id, session_id=session_id, scope_id=scope_id,
+            )
+            return status, result
 
         # 发布会同时持有 runtime/job 锁。已绑定的进度查询不读取未提交数据，
         # 此时只返回准备中；ready 路径仍需锁、会话 gate 和发布结果校验。
+        binding = (device_id, session_id, scope_id, base_snapshot_id)
         if not self._lock.acquire(blocking=False):
             if refresh_token is None or not self._refresh_lock.acquire(blocking=False):
                 raise SnapshotError("snapshot_refresh_busy", status=503, retryable=True)
             try:
-                item = self._refresh_requests.get(refresh_token)
-                if item is None or time.monotonic() - item["created_at"] > 600 or any(
-                    item[key] != value for key, value in (
-                        ("device_id", device_id), ("session_id", session_id),
-                        ("scope_id", scope_id), ("base_snapshot_id", base_snapshot_id),
-                    )
-                ):
-                    raise SnapshotError("snapshot_refresh_token_invalid", status=409)
+                now = time.monotonic()
+                item = bound_request(self._refresh_requests, refresh_token, binding, now)
+                item.last_poll = now
                 return 202, {"protocol": "x4-2", "profile_id": self.profile_id,
                              "scope_id": scope_id, "refresh_token": refresh_token, "state": "pending"}
             finally:
@@ -666,14 +682,9 @@ class AddonRuntime:
         gate = store.pull_gate(device_id, session_id)
         if not gate.allowed:
             raise SnapshotError(gate.reason or "pull_gate_blocked", status=409)
-        now = time.monotonic()
         with self._refresh_lock:
-            for token, item in tuple(self._refresh_requests.items()):
-                if now - item["created_at"] > 600:
-                    del self._refresh_requests[token]
+            now = time.monotonic()
             if refresh_token is None:
-                if len(self._refresh_requests) >= 64:
-                    raise SnapshotError("snapshot_refresh_busy", status=503, retryable=True)
                 try:
                     policy = self.get_sync_policy()
                 except SyncPolicyError as error:
@@ -684,6 +695,7 @@ class AddonRuntime:
                           if scope_id == default_scope.scope_id else service.refresh_scope(scope_id))
                 if source["kind"] == "exclude" and scope_id != default_scope.scope_id:
                     raise SnapshotError("snapshot_refresh_scope_changed", status=409)
+                reserve_slot(self._refresh_requests, now)
                 try:
                     job = manager.request_snapshot(
                         card_ids=source["ids"] if source["kind"] == "card" else None,
@@ -702,25 +714,13 @@ class AddonRuntime:
                     job.cancel()
                     raise SnapshotError("snapshot_refresh_scope_invalid", status=409)
                 refresh_token = "r_" + secrets.token_hex(16)
-                item = {
-                    "device_id": device_id,
-                    "session_id": session_id,
-                    "scope_id": scope_id,
-                    "base_snapshot_id": base_snapshot_id,
-                    "job": job,
-                    "created_at": now,
-                }
-                self._refresh_requests[refresh_token] = item
+                item = self._refresh_requests[refresh_token] = RefreshRequest(binding, now, job)
                 self._observe_device_sync("preparing", device_id=device_id, session_id=session_id,
                                           scope_id=scope_id, job_id=job.job_id if hasattr(job, "job_id") else None)
             else:
-                item = self._refresh_requests.get(refresh_token)
-                if item is None or any(item[key] != value for key, value in (
-                    ("device_id", device_id), ("session_id", session_id),
-                    ("scope_id", scope_id), ("base_snapshot_id", base_snapshot_id),
-                )):
-                    raise SnapshotError("snapshot_refresh_token_invalid", status=409)
-            job = item["job"]
+                item = bound_request(self._refresh_requests, refresh_token, binding, now)
+                item.last_poll = now
+            job = item.job
         common: Dict[str, Any] = {
             "protocol": "x4-2",
             "profile_id": self.profile_id,
@@ -732,17 +732,17 @@ class AddonRuntime:
         if state is None or state in {SnapshotJobState.CREATED, SnapshotJobState.QUEUED,
                      SnapshotJobState.STARTED, SnapshotJobState.PUBLISHING}:
             return 202, {**common, "state": "pending"}
+        with self._refresh_lock:
+            item.finished = True
         if state is SnapshotJobState.STALE_RESULT_DROPPED:
             raise SnapshotError("snapshot_refresh_context_changed", status=409)
         if state is SnapshotJobState.CANCELED:
             raise SnapshotError("snapshot_refresh_canceled", status=409)
         if state is not SnapshotJobState.PUBLISHED or job.result is None:
-            error = getattr(job, "error", None)
+            failure = snapshot_failure(getattr(job, "error", None), "snapshot_refresh_failed")
             with self._lock:
-                self._sync_state = {"stage": "preparing", "state": "failed",
-                    "error": {"code": getattr(error, "code", "snapshot_refresh_failed"),
-                              "message": str(error) if error else "快照准备失败"}}
-            raise SnapshotError(getattr(error, "code", "snapshot_refresh_failed"), status=409)
+                self._sync_state = {"stage": "preparing", "state": "failed", "error": failure}
+            raise SnapshotError(failure["code"], status=409, reason=failure.get("reason"))
         publication = job.result
         if publication.scope_id != scope_id:
             raise SnapshotError("snapshot_refresh_scope_invalid", status=409)
@@ -814,7 +814,7 @@ class AddonRuntime:
                 raise RuntimeError("Store generation changed before compact cache refresh")
             self._collection_generation = generation
         if getattr(self, "_preparation", None) is not None:
-            self._preparation.invalidate()
+            self._preparation.invalidate(writeback=True)
 
     def set_compact_capability(self, report: Mapping[str, Any]) -> None:
         with self._lock:
@@ -836,7 +836,7 @@ class AddonRuntime:
                 "learning_fuzz": "native_only",
                 "device_snapshot_restrictions": ["fsrs_short_term_with_steps", "empty_learning_steps", "empty_relearning_steps"]}
 
-    def note_external_collection_change(self) -> int:
+    def note_external_collection_change(self, *, detected_by_scan: bool = False) -> int:
         """外部评分/Undo/配置编辑使旧授权与 permit 失效；历史收据不改写。"""
         with self._lock:
             if self._state != "running" or self._store is None:
@@ -844,7 +844,7 @@ class AddonRuntime:
             before = int(self._store.get_collection_generation())
             self._store.set_collection_generation(before + 1)
             self._collection_generation = before + 1
-        if getattr(self, "_preparation", None) is not None:
+        if not detected_by_scan and getattr(self, "_preparation", None) is not None:
             self._preparation.invalidate(debounce=True)
         return before + 1
 
@@ -859,6 +859,7 @@ class AddonRuntime:
             store = self._store
             last_snapshot = self._last_snapshot
             catalog_jobs = self._catalog_jobs
+            compact_jobs = self._compact_jobs
             publisher = self._publisher
             cached_counts = dict(self._last_counts)
         last_catalog = catalog_jobs.last_catalog if state == "running" and catalog_jobs is not None else None
@@ -900,8 +901,11 @@ class AddonRuntime:
             },
             "discovery": publisher.status() if publisher else None,
             "preparation": self._preparation.status() if self._preparation is not None else None,
+            "fsrs_issue": self._preparation.fsrs_issue if self._preparation is not None else None,
+            "timezone_issue": self._preparation.timezone_issue if self._preparation is not None else None,
             "persistence": counts,
             "device_version_notice": self.device_version_notice,
+            "writeback_issue": compact_jobs.writeback_issue() if compact_jobs is not None else None,
             "sync": self._current_sync_status(),
         }
 
@@ -932,12 +936,11 @@ class AddonRuntime:
         with self._refresh_lock:
             requests = list(self._refresh_requests.values())
         if requests and result.get("stage") == "preparing":
-            job = requests[-1]["job"]
+            job = requests[-1].job
             if job.state in {SnapshotJobState.FAILED, SnapshotJobState.CANCELED,
                              SnapshotJobState.STALE_RESULT_DROPPED}:
                 error = getattr(job, "error", None)
-                result.update(state="failed", error={"code": getattr(error, "code", job.state.value),
-                              "message": str(error) if error else job.state.value})
+                result.update(state="failed", error=snapshot_failure(error, job.state.value))
             elif job.state is SnapshotJobState.PUBLISHED:
                 result.update(stage="prepared", state="active")
         return result

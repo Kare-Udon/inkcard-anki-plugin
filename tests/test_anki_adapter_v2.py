@@ -216,6 +216,23 @@ class AdapterV2Tests(unittest.TestCase):
         self.assertEqual(snapshot.manifest.baseline_counts["new"], 5)
         self.assertEqual(snapshot.manifest.baseline_counts["review"], 10)
 
+    def test_deck_limit_overrides_do_not_change_the_shared_preset(self) -> None:
+        collection = FakeCollection([FakeCard(1, 10, 2, 42), FakeCard(2, 20, 2, 42)])
+        parent, first, second = (collection.decks.records[i] for i in (1, 10, 20))
+        parent.update(newLimit=3, reviewLimit=0)
+        first.update(newLimit=0, reviewLimit=40)
+        second.update(
+            preset_id=100, config=first["config"], newLimit=None, reviewLimit=5,
+            newLimitToday={"today": 42, "limit": 1},
+        )
+        snapshot = self.make_adapter(collection).export_snapshot(card_ids=["1", "2"])
+        decks = {d.deck_id: d for d in snapshot.decks}
+        self.assertEqual((decks["10"].new_limit, decks["10"].review_limit), (0, 40))
+        self.assertEqual((decks["20"].new_limit, decks["20"].review_limit), (20, 5))
+        self.assertEqual((decks["10"].parent_limit_new, decks["10"].parent_limit_review), (3, 0))
+        preset, = snapshot.presets
+        self.assertEqual((preset.new_limit, preset.review_limit), (20, 50))
+
     def make_anki_2693_collection(self, *, fsrs_enabled=True, today=42):
         collection = FakeCollection([FakeCard(1, 10, 2, today)])
         collection.decks.fsrs_enabled = fsrs_enabled

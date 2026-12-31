@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from test_compact_service import (
     DEVICE,
+    NATIVE_TEMP,
     PROFILE,
     SESSION,
     SyntheticFixture,
@@ -21,7 +22,7 @@ from inkcards_anki_bridge.storage import ReceiptRegressionError
 class GenerationCompatibilityTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(
-            prefix="inkcards-native-service-", dir="/private/tmp"
+            prefix="inkcards-native-service-", dir=NATIVE_TEMP
         )
         self.f = SyntheticFixture(Path(self.tmp.name))
 
@@ -81,6 +82,167 @@ class GenerationCompatibilityTests(unittest.TestCase):
             )
         self.assertEqual(result.status, "idle")
         self.assertTrue(self.f.store.pull_gate(DEVICE, SESSION).allowed)
+
+    def _sync_previous_score(self, *, gap=True):
+        times = self.f.times()
+        snapshot = self.f.publish_production_snapshot()
+        self.f.receive(snapshot, [[1, 3, times[0], 120], [1, 4, times[1], 130]])
+        self.assertEqual(self.f.apply_one().status, "applied")
+        cid = self.f.meta["card_ids"][0]
+        db = self.f.collection.db
+        self.assertEqual(db.scalar("SELECT usn FROM cards WHERE id=?", cid), -1)
+        self.assertEqual(db.scalar("SELECT usn FROM revlog WHERE cid=?", cid), -1)
+        db.execute("UPDATE cards SET usn=599 WHERE id=?", cid)
+        db.execute("UPDATE revlog SET usn=599 WHERE cid=?", cid)
+        if gap:
+            self.f.store.set_collection_generation(2)
+        return cid
+
+    def test_synced_predecessor_applies_once_across_generation_gap(self):
+        cid = self._sync_previous_score()
+        with count_active_answers(self.f) as calls:
+            result = self.f.apply_one()
+            self.assertEqual(result.status, "applied", result.to_dict())
+            again = self.f.service.recover_pending(
+                self.f.collection, DEVICE, SESSION, collection_identity=PROFILE, expected_generation=3
+            )
+        self.assertEqual((calls[0], again.status), (1, "idle"))
+        self.assertEqual(self.f.collection.db.list(
+            "SELECT usn FROM revlog WHERE cid=? ORDER BY id", cid
+        ), [599, -1])
+
+    def _sync_after_new_snapshot(self):
+        times = self.f.times()
+        self.f.receive(self.f.publish_production_snapshot(), [[1, 3, times[0], 120]])
+        self.assertEqual(self.f.apply_one().status, "applied")
+        self.f.store.set_collection_generation(2)
+        snapshot = self.f.publish_production_snapshot()
+        receipts, conflict = self.f.store.receive_compact_batch(
+            DEVICE, SESSION, snapshot, 2, [[1, 4, times[1], 130]]
+        )
+        self.assertTrue(receipts and not conflict)
+        cid = self.f.meta["card_ids"][0]
+        db = self.f.collection.db
+        db.execute("UPDATE cards SET usn=601 WHERE id=?", cid)
+        db.execute("UPDATE revlog SET usn=601 WHERE cid=?", cid)
+        self.f.store.set_collection_generation(3)
+        return cid
+
+    def test_synced_receipt_after_new_snapshot_applies_once(self):
+        cid = self._sync_after_new_snapshot()
+        with count_active_answers(self.f) as calls:
+            self.assertEqual(self.f.apply_one().status, "applied")
+            again = self.f.service.recover_pending(
+                self.f.collection, DEVICE, SESSION, collection_identity=PROFILE, expected_generation=4
+            )
+        self.assertEqual((calls[0], again.status), (1, "idle"))
+        self.assertEqual(self.f.collection.db.list(
+            "SELECT usn FROM revlog WHERE cid=? ORDER BY id", cid
+        ), [601, -1])
+
+    def test_synced_snapshot_anchor_survives_later_gap(self):
+        cid = self._sync_after_new_snapshot()
+        event = self.f.store.query_compact_events(DEVICE, SESSION)[1]
+        receipts, conflict = self.f.store.receive_compact_batch(
+            DEVICE, SESSION, event.snapshot_id, 3, [[1, 3, self.f.times()[2], 120]]
+        )
+        self.assertTrue(receipts and not conflict)
+        with count_active_answers(self.f) as calls:
+            self.assertEqual(self.f.apply_one().status, "applied")
+            self.f.store.set_collection_generation(5)
+            self.assertEqual(self.f.apply_one().status, "applied")
+        self.assertEqual(calls[0], 2)
+        self.assertEqual(self.f.collection.db.scalar("SELECT count(*) FROM revlog WHERE cid=?", cid), 3)
+
+    def test_store_rechecks_synced_snapshot_history_before_intent(self):
+        self._sync_after_new_snapshot()
+        original = self.f.store.begin_compact_apply
+
+        def forged(*args, **kwargs):
+            kwargs = copy.deepcopy(kwargs)
+            kwargs["plan_json"]["before"]["native_revlogs"][0][7] += 1
+            return original(*args, **kwargs)
+
+        with patch.object(self.f.store, "begin_compact_apply", side_effect=forged):
+            with count_active_answers(self.f, forbid=True), self.assertRaises(ReceiptRegressionError) as caught:
+                self.f.apply_one()
+        self.assertEqual(caught.exception.code, "compact_snapshot_baseline_invalid")
+        self.assertIsNone(self.f.store.query_compact_applications(DEVICE, SESSION)[1].intent_id)
+
+    def test_synced_new_snapshot_still_rejects_history_drift(self):
+        cid = self._sync_after_new_snapshot()
+        db = self.f.collection.db
+        for field in ("usn", "time", "ease", "ivl"):
+            with self.subTest(field=field), count_active_answers(self.f, forbid=True):
+                db.execute(f"UPDATE revlog SET {field}={field}+1 WHERE cid=?", cid)
+                try:
+                    with self.assertRaises(CompactApplicationError) as caught:
+                        self.f.apply_one()
+                    self.assertEqual(caught.exception.code, "snapshot_last_review_source_conflict")
+                    self.assertIsNone(self.f.store.query_compact_applications(DEVICE, SESSION)[1].intent_id)
+                finally:
+                    db.execute(f"UPDATE revlog SET {field}={field}-1 WHERE cid=?", cid)
+
+    def test_synced_predecessor_without_generation_gap(self):
+        self._sync_previous_score(gap=False)
+        self.assertEqual(self.f.apply_one().status, "applied")
+
+    def test_sync_requires_consistent_assignment_and_keeps_prior_usns(self):
+        from anki.cards_pb2 import Card
+        from inkcards_anki_bridge.anki.compact_260903 import CompactNativeError, verify_receipt_native
+
+        def card_hex(usn):
+            return Card(id=7, usn=usn).SerializeToString(deterministic=True).hex()
+
+        def review(row_id, usn):
+            return [row_id, 7, usn, 3, 5, 2, 2500, 500, 1]
+
+        receipt = {"native_card_hex": card_hex(-1), "native_revlogs": [review(1, 12), review(2, -1)]}
+        synced = [review(1, 12), review(2, 599)]
+        verify_receipt_native(receipt, card_hex(599), synced)
+        self.assertEqual(synced[1][2], 599)
+        self.assertEqual(receipt["native_revlogs"][1][2], -1)
+        for history in (
+            [review(1, 599), review(2, 599)],
+            [review(1, 12), review(2, 600)],
+            synced[:1], synced[::-1], synced + [review(3, 599)],
+        ):
+            with self.subTest(history=history), self.assertRaises(CompactNativeError):
+                verify_receipt_native(receipt, card_hex(599), history)
+        confirmed = {"native_card_hex": card_hex(599), "native_revlogs": synced}
+        for usn in (-1, 600):
+            with self.subTest(usn=usn), self.assertRaises(CompactNativeError):
+                verify_receipt_native(confirmed, card_hex(usn), synced)
+
+    def test_sync_between_authorization_and_apply_requires_fresh_authorization(self):
+        cid = self._sync_previous_score()
+        args = dict(collection_identity=PROFILE, expected_generation=2)
+        auth = self.f.service.authorize_next(self.f.collection, DEVICE, SESSION, **args)
+        self.f.collection.db.execute("UPDATE revlog SET usn=600 WHERE cid=?", cid)
+        with count_active_answers(self.f, forbid=True):
+            result = self.f.service.apply_pending(
+                self.f.collection, DEVICE, SESSION, authorization=auth, **args
+            )
+        self.assertEqual(result.status, "blocked")
+        self.assertIsNone(self.f.store.query_compact_applications(DEVICE, SESSION)[1].intent_id)
+
+    def test_sync_does_not_hide_native_or_history_edits(self):
+        cid = self._sync_previous_score()
+        db = self.f.collection.db
+        for table, key, field in (
+            ("cards", "id", "mod"), ("cards", "id", "flags"), ("cards", "id", "ivl"),
+            ("revlog", "cid", "factor"), ("revlog", "cid", "ease"),
+        ):
+            with self.subTest(field=field), count_active_answers(self.f, forbid=True):
+                db.execute(f"UPDATE {table} SET {field}={field}+1 WHERE {key}=?", cid)
+                try:
+                    with self.assertRaises(CompactApplicationError):
+                        self.f.apply_one()
+                    self.assertIsNone(
+                        self.f.store.query_compact_applications(DEVICE, SESSION)[1].intent_id
+                    )
+                finally:
+                    db.execute(f"UPDATE {table} SET {field}={field}-1 WHERE {key}=?", cid)
 
     def test_changed_state_still_rejects_before_intent(self):
         self.pending()

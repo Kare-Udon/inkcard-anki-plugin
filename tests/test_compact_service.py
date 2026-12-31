@@ -1,6 +1,6 @@
 """真实 Anki + ProfileStore 的有界生产链路与独立进程中断验证。
 
-所有 Collection 均由本测试在 /private/tmp 新建。正常设备策略快照经有界 QueryOp
+所有 Collection 均由本测试在独立测试临时目录新建。正常设备策略快照经有界 QueryOp
 context producer 导出并原样发布；旧无 context 兼容入口只用于失败关闭检查。
 """
 
@@ -10,11 +10,12 @@ import copy
 import hashlib
 import json
 import os
-import select
+import queue
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import closing, contextmanager
@@ -55,12 +56,17 @@ CRASH_PHASES = (
 )
 
 
+# 旧 macOS 测试也直接使用这个前缀。Windows 仅接受当前临时目录中的专用子目录。
+NATIVE_TEMP = Path(tempfile.gettempdir() if os.name == "nt" else "/private/tmp").resolve()
+
+
 class SyntheticFixture:
     """只创建或重开本测试生成的临时文件。"""
 
     def __init__(self, root: Path, *, create: bool = True, nested: bool = True) -> None:
         self.root = root.resolve()
-        if not str(self.root).startswith("/private/tmp/inkcards-native-service-"):
+        relative = self.root.relative_to(NATIVE_TEMP) if self.root.is_relative_to(NATIVE_TEMP) else None
+        if not relative or not relative.parts or not relative.parts[0].startswith("inkcards-native-service-"):
             raise RuntimeError("拒绝打开非测试所有的 Collection")
         self.root.mkdir(parents=True, exist_ok=True)
         self.closed = False
@@ -225,7 +231,7 @@ def count_active_answers(fixture: SyntheticFixture, *, forbid: bool = False):
 
 def checkpoint(phase: str) -> None:
     print("INKCARDS_CHECKPOINT " + canonical_json({"phase": phase, "pid": os.getpid()}), flush=True)
-    # 父进程只对该测试所有的子进程发送真实 SIGKILL；不正常关闭数据库。
+    # 父进程只对该测试所有的子进程执行强制终止；不正常关闭数据库。
     sys.stdin.read()
     raise RuntimeError("checkpoint 不应通过 stdin 继续")
 
@@ -298,44 +304,58 @@ def crash_worker(root: Path, phase: str) -> None:
 def run_sigkill(root: Path, phase: str) -> dict:
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    # Windows 虚拟环境的启动器会再派生进程。直接启动解释器，使检查点 PID 与子进程句柄一致。
+    executable = sys.executable
+    if os.name == "nt":
+        executable = sys._base_executable
+        env["PYTHONPATH"] = os.pathsep.join(sys.path)
     process = subprocess.Popen(
-        [sys.executable, "-B", str(Path(__file__).resolve()), "--crash-worker", str(root), phase],
+        [executable, "-B", str(Path(__file__).resolve()), "--crash-worker", str(root), phase],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
     )
-    deadline = time.monotonic() + 30
+    # Windows 的 select 不能等待匿名管道。只读取此子进程的 stdout。
+    result = queue.Queue()
     lines = []
-    reached = None
+
+    def read_checkpoint():
+        for line in process.stdout:
+            lines.append(line)
+            if line.startswith("INKCARDS_CHECKPOINT "):
+                result.put(line)
+                return
+        result.put(None)
+
+    reader = threading.Thread(target=read_checkpoint, daemon=True)
+    reader.start()
     try:
-        while time.monotonic() < deadline:
-            ready, _, _ = select.select([process.stdout], [], [], 0.1)
-            if ready:
-                line = process.stdout.readline()
-                lines.append(line)
-                if line.startswith("INKCARDS_CHECKPOINT "):
-                    reached = json.loads(line.split(" ", 1)[1])
-                    break
-            if process.poll() is not None:
-                break
-        if reached is None:
-            process.kill()
-            out, err = process.communicate(timeout=5)
-            raise AssertionError("中断点未达到: " + "".join(lines) + out + err)
+        line = result.get(timeout=30)
+        reader.join()
+        if line is None:
+            raise AssertionError("中断点未达到: " + "".join(lines) + process.stderr.read())
+        reached = json.loads(line.split(" ", 1)[1])
         if reached["phase"] != phase or reached["pid"] != process.pid:
             raise AssertionError("checkpoint 身份不符")
-        os.kill(process.pid, signal.SIGKILL)
+        if process.poll() is not None:
+            raise AssertionError("子进程在检查点前已退出")
+        process.kill()
         out, err = process.communicate(timeout=5)
-        if process.returncode != -signal.SIGKILL:
-            raise AssertionError("未由真实 SIGKILL 终止")
-        return {"phase": phase, "pid": process.pid, "signal": "SIGKILL", "returncode": process.returncode, "stdout": "".join(lines) + out, "stderr": err}
+        expected = 1 if os.name == "nt" else -signal.SIGKILL
+        if process.returncode != expected:
+            raise AssertionError("子进程未按预期强制终止")
+        return {"phase": phase, "pid": process.pid, "signal": "TerminateProcess" if os.name == "nt" else "SIGKILL",
+                "returncode": process.returncode, "stdout": "".join(lines) + out, "stderr": err}
     finally:
         if process.poll() is None:
             process.kill()
             process.wait(timeout=5)
+        reader.join(timeout=5)
+        for stream in (process.stdin, process.stdout, process.stderr):
+            stream.close()
 
 
 class CompactServiceTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tempdir = tempfile.TemporaryDirectory(prefix="inkcards-native-service-", dir="/private/tmp")
+        self.tempdir = tempfile.TemporaryDirectory(prefix="inkcards-native-service-", dir=NATIVE_TEMP)
         self.root = Path(self.tempdir.name)
         self.fixture = SyntheticFixture(self.root / "main")
 

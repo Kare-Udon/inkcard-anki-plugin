@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
+from .error_catalog import failure_code
 from .logging_control import AddonLogger
 
 
@@ -68,6 +69,7 @@ class LifecycleController:
         self._enabled = True
         self._runtime: RuntimeLike | None = None
         self._runtime_profile: str | None = None
+        self._startup_error: str | None = None
         self._ui_cleanup = ui_cleanup
         self._deck_return_started: float | None = None
         self._ankiweb_sync_started: float | None = None
@@ -88,6 +90,12 @@ class LifecycleController:
     def runtime(self) -> RuntimeLike | None:
         with self._lock:
             return self._runtime
+
+    @property
+    def startup_error(self) -> str | None:
+        """启动未成功时只保留本次的已知业务码，不保留异常、路径或资料库。"""
+        with self._lock:
+            return self._startup_error
 
     @property
     def logging_core(self) -> AddonLogger | None:
@@ -199,13 +207,22 @@ class LifecycleController:
         if isinstance(initiator, CompactOperationInitiator):
             return
         relevant = ("card", "note", "deck", "notetype", "config", "deck_config", "study_queues")
-        if not any(getattr(changes, key, False) is True for key in relevant):
-            return
+        changed = any(getattr(changes, key, False) is True for key in relevant)
         with self._lock:
             runtime, profile = self._runtime, self._runtime_profile
-            finished, self._sync_finished_at = self._sync_finished_at, None
+            finished = self._sync_finished_at
+            if changed:
+                self._sync_finished_at = None
         try:
             if runtime is None or not self._is_running(runtime) or self._profile_provider() != profile:
+                return
+            if not changed:
+                # 旧预设接口可能已写库而 CollectionOp 返回空的 OpChanges。
+                # 只请求异步复核，确认来源改变后才推进代次。忽略纯界面事件。
+                fields = getattr(changes, "ListFields", None)
+                recheck = getattr(runtime, "recheck_collection_source", None)
+                if callable(fields) and not fields() and callable(recheck):
+                    recheck()
                 return
             # AnkiWeb 同步结束紧接着会发出一次全量界面刷新，即使没有改卡。
             # 只让这一条通知复查来源，真实编辑仍立即作废旧版本。
@@ -315,6 +332,8 @@ class LifecycleController:
             with self._lock:
                 self._runtime = None
                 self._runtime_profile = None
+                if self._enabled:
+                    self._startup_error = failure_code(exc, "startup_failed")
             self._report("profile_did_open startup", exc)
             return
 
@@ -324,6 +343,7 @@ class LifecycleController:
             else:
                 self._runtime = runtime
                 self._runtime_profile = profile
+                self._startup_error = None
                 discard = False
         if discard:
             self._safe_stop(runtime, "startup raced with shutdown")
@@ -337,6 +357,7 @@ class LifecycleController:
         runtime = self._runtime
         self._runtime = None
         self._runtime_profile = None
+        self._startup_error = None
         self._deck_return_started = None
         self._ankiweb_sync_started = None
         self._sync_finished_at = None

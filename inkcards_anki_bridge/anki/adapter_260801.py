@@ -23,6 +23,7 @@ from typing import (
 )
 
 from ..adapter import AnkiAdapterError
+from ..error_catalog import describe
 from ..sync_cache import SyncCache
 from .application_context import (
     capture_collection_context,
@@ -164,6 +165,25 @@ def _integer(value: Any) -> Optional[int]:
     return int(number)
 
 
+def _preset_limits(config: Any) -> tuple[int | None, int | None]:
+    return (
+        _integer(_nested(config, "new.perDay", "new.per_day", "new_limit")),
+        _integer(_nested(config, "rev.perDay", "review.per_day", "review_limit")),
+    )
+
+
+def _deck_limits(
+    record: Mapping[str, Any], preset: tuple[int | None, int | None]
+) -> tuple[int | None, int | None]:
+    # 牌组可单独设置 0。旧设备的全局字段没有到期日，不能固化 Anki 仅今天的临时调整。
+    new = _first(record, "new_limit", "new_per_day", "newLimit")
+    review = _first(record, "review_limit", "review_per_day", "reviewLimit")
+    return (
+        preset[0] if new is None else _integer(new),
+        preset[1] if review is None else _integer(review),
+    )
+
+
 def _scheduler_today(collection: Any) -> Optional[int]:
     scheduler = _value(collection, "sched", "scheduler", default=None)
     today = _integer(_first(scheduler, "today", "today_day", "day"))
@@ -200,6 +220,18 @@ def _global_fsrs_enabled(manager: Any, deck_id: str) -> Optional[bool]:
         return None
     enabled = _value(state, "fsrs", default=_MISSING)
     return enabled if isinstance(enabled, bool) else None
+
+
+def fsrs_issue(collection: Any) -> Optional[str]:
+    """在 QueryOp 中读取全库开关。新库可能没有裸配置键，以 Anki 的解析结果为准。"""
+    enabled = _global_fsrs_enabled(_value(collection, "decks", "deck_manager"), "1")
+    if enabled is False:
+        return "fsrs_disabled"
+    if enabled is None:
+        return "fsrs_status_unavailable"
+    if _value(collection, "fsrs_short_term_with_steps_enabled", default=None) is True:
+        return "fsrs_short_term_with_steps_device_unsupported"
+    return None
 
 
 def _enum_int(value: Any, names: Mapping[str, int]) -> Optional[int]:
@@ -648,9 +680,10 @@ class Anki260801Adapter:
 
     def device_preset_restrictions(self, collection: Any, deck_ids: Sequence[str]) -> Tuple[str, ...]:
         """预检直接读取选定范围的原始配置，拒绝设备未支持的短期状态机。"""
+        global_issue = fsrs_issue(collection)
+        if global_issue:
+            return (global_issue,)
         reasons = set()
-        if _value(collection, 'fsrs_short_term_with_steps_enabled', default=None) is True:
-            reasons.add('fsrs_short_term_with_steps_device_unsupported')
         for record in self._deck_records(collection, deck_ids).values():
             config = _value(record, 'config', default=None)
             for path, code in (('new.delays', 'fsrs_empty_learning_steps_device_unsupported'),
@@ -933,16 +966,8 @@ class Anki260801Adapter:
             if not config:
                 unsupported.append("deck_preset_config_unavailable")
 
-            new_limit = _integer(
-                _first(record, "new_limit", "new_per_day")
-                if _first(record, "new_limit", "new_per_day") is not None
-                else _nested(config, "new.perDay", "new.per_day", "new_limit")
-            )
-            review_limit = _integer(
-                _first(record, "review_limit", "review_per_day")
-                if _first(record, "review_limit", "review_per_day") is not None
-                else _nested(config, "rev.perDay", "review.per_day", "review_limit")
-            )
+            preset_limits = _preset_limits(config)
+            new_limit, review_limit = _deck_limits(record, preset_limits)
             learning_limit_raw = _first(record, "learning_limit", "learn_per_day")
             if learning_limit_raw is None:
                 learning_limit_raw = _nested(config, "learn.perDay", "learning.per_day", "learning_limit")
@@ -979,8 +1004,7 @@ class Anki260801Adapter:
             if parent is not None and manager is not None:
                 parent_record = self._deck_record(manager, str(parent))
                 parent_config = _value(parent_record, "config", default={}) or {}
-                parent_new = _integer(_nested(parent_config, "new.perDay", "new.per_day", "new_limit"))
-                parent_review = _integer(_nested(parent_config, "rev.perDay", "review.per_day", "review_limit"))
+                parent_new, parent_review = _deck_limits(parent_record, _preset_limits(parent_config))
                 parent_learning_raw = _nested(parent_config, "learn.perDay", "learning.per_day", "learning_limit")
                 parent_learning = _integer(parent_learning_raw)
                 if parent_new is None:
@@ -1074,8 +1098,8 @@ class Anki260801Adapter:
                     desired_retention=_number(desired),
                     learning_steps=tuple(learning_steps) if not isinstance(learning_steps, str) else (learning_steps,),
                     relearning_steps=tuple(relearning_steps) if not isinstance(relearning_steps, str) else (relearning_steps,),
-                    new_limit=new_limit,
-                    review_limit=review_limit,
+                    new_limit=preset_limits[0],
+                    review_limit=preset_limits[1],
                     unsupported=tuple(preset_unsupported),
                     max_interval_days=maximum_interval,
                     learning_steps_unit='minutes',
@@ -1316,6 +1340,14 @@ class Anki260801Adapter:
             max_card_ids=max_card_ids,
             cancel_check=cancel_check,
         )
+        # 自动同步要在过滤完排除范围后再判断。空范围仍可同步，非空范围先检查再渲染。
+        if excluded_deck_ids is not None and selected_ids:
+            issue = fsrs_issue(collection)
+            if issue:
+                raise AnkiAdapterError(
+                    "snapshot_content_unsupported", describe(issue),
+                    status=409, retryable=False, reason=issue,
+                )
         # 牌组搜索已包含子牌组；仅在调用方显式给出 card_ids 时按 deck_ids
         # 交集过滤，不能把搜索所得的子牌组卡再按父牌组 ID 丢弃。
         selected_decks = (

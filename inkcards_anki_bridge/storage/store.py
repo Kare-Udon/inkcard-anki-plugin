@@ -2575,6 +2575,7 @@ class ProfileStore(DeviceManagementStore):
             chain_rows: List[sqlite3.Row] = []
             used_card_projection = False
             frozen_baseline = None
+            prior_receipts = []
             compatibility_verified = False
             for row in remaining:
                 self._require_valid_compact_terminal_receipt(db, row)
@@ -2595,6 +2596,8 @@ class ProfileStore(DeviceManagementStore):
                         raise ReceiptRegressionError('fresh snapshot baseline is not bound to the native plan', 'compact_snapshot_baseline_invalid')
                     # 所有旧收据已完整核验。冻结快照之前的历史不覆盖此新基线；
                     # 只要求该基线之后的同卡事件形成唯一链，不删改历史收据。
+                    prior_receipts = [row for row in remaining
+                                      if int(row["collection_generation_after"]) <= context.source.collection_generation]
                     remaining = [row for row in remaining
                                  if int(row['collection_generation_after']) > context.source.collection_generation]
                     frozen_baseline = (snapshot_record, context, native_plan)
@@ -2655,19 +2658,17 @@ class ProfileStore(DeviceManagementStore):
                     history_hash = context.source.card_review_log_hashes.get(str(event["card_id"]))
                     if history_hash is None:
                         history_hash = context.source.card_last_review_time_sources.get(str(event["card_id"]), {}).get("revlog_sha256")
-                    if history_hash is None or json_sha256(anchor["before"].get("native_revlogs")) != history_hash:
+                    if history_hash is None:
                         raise ReceiptRegressionError("frozen review history is not proven", "compact_snapshot_baseline_invalid")
+                    if json_sha256(anchor["before"].get("native_revlogs")) != history_hash:
+                        # 只允许快照之前唯一的最新收据证明同步分配。后续同卡事件也要核验最早的写入前状态。
+                        generation = max((int(row["collection_generation_after"]) for row in prior_receipts), default=-1)
+                        prior = [row for row in prior_receipts if int(row["collection_generation_after"]) == generation]
+                        if len(prior) != 1 or generation >= context.source.collection_generation or prior[0]["collection_identity"] != collection_identity:
+                            raise ReceiptRegressionError("frozen review history is not proven", "compact_snapshot_baseline_invalid")
+                        self._verify_compact_native_receipt(db, prior[0], anchor["before"], history_hash)
                     if chain_rows:
-                        latest = chain_rows[0]
-                        evidence = {row["stage"]: json.loads(row["evidence_json"]) for row in db.execute(
-                            "SELECT stage,evidence_json FROM compact_score_evidence WHERE profile_id=? AND device_id=? AND session_id=? AND sequence=?",
-                            (self._profile_id, latest["device_id"], latest["session_id"], latest["sequence"]),
-                        ).fetchall()}
-                        final = evidence.get("score_verified", {}).get("native_observed")
-                        if final is None:
-                            final = evidence.get("recovery_classification", {}).get("verification", {}).get("final_native_readback")
-                        if not isinstance(final, Mapping) or not isinstance(final.get("native_revlogs"), list) or final["native_revlogs"] != native_plan["before"].get("native_revlogs"):
-                            raise ReceiptRegressionError("latest receipt history changed", "compact_snapshot_baseline_invalid")
+                        self._verify_compact_native_receipt(db, chain_rows[0], native_plan["before"])
                 compatibility_verified = self._require_snapshot_counter_path(
                     db, context, collection_generation, collection_identity, before, proof_json=proof_json,
                 )
@@ -3087,6 +3088,30 @@ class ProfileStore(DeviceManagementStore):
             for deck_id, value in target_counters.items()
         ):
             raise ReceiptRegressionError("compact current counters do not match the applied receipt path", "generation_mismatch")
+
+    def _verify_compact_native_receipt(
+        self, db: sqlite3.Connection, receipt: sqlite3.Row, before: Mapping[str, Any],
+        history_hash: Optional[str] = None,
+    ) -> None:
+        """从已核验的终态收据独立比对原生卡片和完整复习记录。"""
+        from ..anki.compact_260903 import CompactNativeError, verify_receipt_native
+        from ..anki.compact_projection import json_sha256
+
+        evidence = {row["stage"]: json.loads(row["evidence_json"]) for row in db.execute(
+            "SELECT stage,evidence_json FROM compact_score_evidence WHERE profile_id=? AND device_id=? AND session_id=? AND sequence=?",
+            (self._profile_id, receipt["device_id"], receipt["session_id"], receipt["sequence"]),
+        )}
+        final = evidence.get("score_verified", {}).get("native_observed")
+        if final is None:
+            final = evidence.get("recovery_classification", {}).get("verification", {}).get("final_native_readback")
+        if not isinstance(final, Mapping) or (
+            history_hash is not None and json_sha256(final.get("native_revlogs")) != history_hash
+        ):
+            raise ReceiptRegressionError("latest receipt history changed", "compact_snapshot_baseline_invalid")
+        try:
+            verify_receipt_native(final, before.get("native_card_hex"), before.get("native_revlogs"))
+        except CompactNativeError as exc:
+            raise ReceiptRegressionError("latest receipt history changed", "compact_snapshot_baseline_invalid") from exc
 
     def _compact_terminal_receipt_valid(
         self,

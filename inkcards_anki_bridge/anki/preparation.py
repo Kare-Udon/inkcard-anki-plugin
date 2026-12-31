@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import secrets
+import sys
 import tempfile
 import threading
 import time
@@ -13,10 +14,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..services.refresh_tokens import RefreshRequest, bound_request, reserve_slot
+from ..services.snapshot_files import ArtifactError
 from ..services.snapshots import SnapshotError
 from ..storage import StorageError
+from . import application_context
+from .adapter_260801 import fsrs_issue
 from .operations import OperationState
-from .snapshot_jobs import SnapshotCaptureDeferred, SnapshotJobState
+from .snapshot_jobs import SnapshotCaptureDeferred, SnapshotJobState, snapshot_failure
 
 PREPARED_SCHEMA = "inkcards-prepared-v3"
 IDLE_SCAN_SECONDS = 300
@@ -30,6 +35,8 @@ class SourceSignature:
     media_dir: str
     media: str
     day_cutoff: int
+    fsrs_issue: str | None = None
+    timezone_issue: str | None = None
 
 
 def media_entries(directory):
@@ -57,7 +64,20 @@ def source_signature(collection, excluded):
     records.append(collection.db.all("select * from config order by key"))
     media_dir = collection.media.dir()
     media = media_entries(media_dir)
+    issue = fsrs_issue(collection)
     records.extend((media, list(excluded), int(collection.sched.today)))
+    # 保留已启用且设置可用的既有缓存。不能在开关不可读时沿用通过检查的快照。
+    if issue:
+        records.append(issue)
+    zone, _ = application_context._timezone_identity()
+    timezone_issue = None
+    if not zone:
+        timezone_issue = "system_timezone_missing"
+    elif zone != application_context.WRITEBACK_TIMEZONE:
+        timezone_issue = "system_timezone_unsupported"
+    # Windows 旧缓存缺少时区证据。只让下一次快照重新捕获，不回填已有评分的上下文。
+    if sys.platform == "win32" or timezone_issue:
+        records.append(("timezone", zone))
     raw = json.dumps(
         records,
         ensure_ascii=False,
@@ -69,6 +89,8 @@ def source_signature(collection, excluded):
         str(media_dir),
         hashlib.sha256(json.dumps(media).encode()).hexdigest(),
         int(collection.sched.day_cutoff),
+        issue,
+        timezone_issue,
     )
 
 
@@ -97,6 +119,8 @@ class PreparedSync:
         self._tokens = {}
         self._timer = None
         self._source = None
+        self._fsrs_issue = None
+        self._timezone_issue = None
         self._source_recheck = False
         self._source_revision = 0
         self._on_demand = on_demand
@@ -185,9 +209,13 @@ class PreparedSync:
                 "preparation", "cleanup_failed", error, stage="preparation"
             )
 
-    def invalidate(self, *, debounce=False):
+    def invalidate(self, *, debounce=False, writeback=False):
         with self._lock:
             self._revision += 1
+            # 写回使成功的旧快照过期，但不能掩盖真实的读取失败。
+            # 用户编辑来源或范围则需要丢弃整次扫描，包括晚到的异常。
+            if not writeback:
+                self._source_revision += 1
             self._ready = None
             self._error = None
             self._next_scan = self.clock() + EDIT_DELAY_SECONDS if debounce and not self._requested else 0
@@ -195,14 +223,26 @@ class PreparedSync:
     def recheck_source(self):
         with self._lock:
             self._source_recheck = True
+            self._error = None
             self._source_revision += 1
             self._revision += 1
             self._next_scan = 0
 
+    @property
+    def fsrs_issue(self):
+        with self._lock:
+            return self._fsrs_issue
+
+    @property
+    def timezone_issue(self):
+        with self._lock:
+            return self._timezone_issue
+
     def status(self):
         with self._lock:
             if self._error:
-                return {"state": "failed", "stage": "failed", "error_code": self._error}
+                return {"state": "failed", "stage": "failed", "error_code": self._error["code"],
+                        "error": dict(self._error)}
             if self._ready and not self._requested and not self._source_recheck:
                 return {"state": "ready", "stage": "ready"}
             if self._on_demand and not self._requested:
@@ -259,10 +299,12 @@ class PreparedSync:
             else:
                 with self._lock:
                     self._ready = None
-                    self._error = (
-                        getattr(job.error, "code", None) or "snapshot_refresh_failed"
-                    )
+                    self._error = failure = snapshot_failure(job.error, "snapshot_refresh_failed")
                     self._next_scan = self.clock() + (5 if self._on_demand else RETRY_SECONDS)
+                self.runtime.logging_core.emit(
+                    "warn", "preparation", "export_failed", stage="exporting",
+                    code=failure["code"], reason=failure.get("reason"),
+                )
             return
         with self._lock:
             if (self._on_demand and not self._requested) or self._scan_busy:
@@ -276,7 +318,7 @@ class PreparedSync:
             self._scan_busy = True
             if self._started_at is None:
                 self._started_at = self.clock()
-            source_revision = self._source_revision
+            source_revision, revision = self._source_revision, self._revision
         # 上次发布已结束，以下短操作不与发布的大锁竞争。
         try:
             context = self.runtime.snapshot_context()
@@ -285,32 +327,34 @@ class PreparedSync:
                 context,
                 lambda col: self._read_source(col, excluded),
                 on_complete=lambda result: self._scanned(
-                    result, excluded, source_revision
+                    result, excluded, source_revision, revision
                 ),
             )
         except Exception as error:  # noqa: BLE001 - 后台边界将所有失败记入状态与日志。
-            self._failed(error)
+            with self._lock:
+                self._scan_busy = False
+            self._failed(error, "source_scan_failed", revision=revision)
 
     def _read_source(self, collection, excluded):
         if not self._host_available():
             raise SnapshotCaptureDeferred()
         return source_signature(collection, excluded)
 
-    def _scanned(self, result, excluded, source_revision):
+    def _scanned(self, result, excluded, source_revision, revision):
         # 恢复旧快照及提交导出作业期间仍然占用本次扫描，避免定时器重复调度。
         try:
-            self._accept_scan(result, excluded, source_revision)
+            self._accept_scan(result, excluded, source_revision, revision)
         finally:
             with self._lock:
                 self._scan_busy = False
 
-    def _accept_scan(self, result, excluded, source_revision):
+    def _accept_scan(self, result, excluded, source_revision, revision):
         with self._lock:
             if self._closed:
                 return
             if source_revision != self._source_revision:
-                self._next_scan = 0
                 return
+            accepted_revision = self._revision
             if isinstance(result.error, SnapshotCaptureDeferred):
                 self._next_scan = 0
                 return
@@ -323,7 +367,9 @@ class PreparedSync:
                 self._error = None
                 return
         if result.state is not OperationState.COMPLETED:
-            self._failed(result.error or RuntimeError("source scan failed"))
+            self._failed(
+                result.error or RuntimeError("source scan failed"), "source_scan_failed", revision=accepted_revision
+            )
             return
         try:
             source = result.value if isinstance(result.value, SourceSignature) else None
@@ -331,8 +377,11 @@ class PreparedSync:
             generation = self.runtime.collection_generation
             scope = self.runtime.default_sync_scope_id()
             with self._lock:
-                if source_revision != self._source_revision:
+                # 验证开关和卡库的同一份读取。配置编辑期间完成的旧扫描不能触发提示或导出。
+                if source_revision != self._source_revision or revision != self._revision:
                     return
+                self._fsrs_issue = source.fsrs_issue if source else None
+                self._timezone_issue = source.timezone_issue if source else None
                 if self._ready and (signature, generation, scope) == (
                     self._signature,
                     self._generation,
@@ -365,6 +414,8 @@ class PreparedSync:
                 )
                 if manifest is not None and snapshot.snapshot_generation == generation:
                     with self._lock:
+                        if self._closed or revision != self._revision:
+                            return
                         self._ready = saved
                         self._signature = signature
                         self._generation = generation
@@ -383,9 +434,10 @@ class PreparedSync:
                 and signature != prior_signature
                 and (generation == prior_generation or recheck)
             ):
-                generation = self.runtime.note_external_collection_change()
+                # 本次扫描已识别变更，直接使用新代次，避免回调作废自身。
+                generation = self.runtime.note_external_collection_change(detected_by_scan=True)
             with self._lock:
-                if self._closed or source_revision != self._source_revision:
+                if self._closed or revision != self._revision or source_revision != self._source_revision:
                     return
                 self._signature, self._generation, self._scope = (
                     signature,
@@ -405,7 +457,7 @@ class PreparedSync:
                 self._job = job
                 self._job_revision = job_revision
         except Exception as error:  # noqa: BLE001 - 后台边界将所有失败记入状态与日志。
-            self._failed(error)
+            self._failed(error, "snapshot_prepare_failed", revision=revision)
 
     def _watermark(self):
         store = self.runtime.store
@@ -471,21 +523,29 @@ class PreparedSync:
                     self._error = None
                     self._validated()
         except Exception as error:  # noqa: BLE001 - 后台边界将所有失败记入状态与日志。
-            self._failed(error)
+            self._failed(error, "snapshot_pack_failed", revision=revision)
         finally:
             with self._lock:
                 self._packing = None
             self.runtime.logging_core.timing("artifact_pack", int((self.clock() - started) * 1000))
 
-    def _failed(self, error):
+    def _failed(self, error, fallback, *, revision=None):
         with self._lock:
+            if self._closed or revision is not None and revision != self._revision:
+                return
             self._scan_busy = False
             self._ready = None
-            self._error = getattr(error, "code", None) or "snapshot_prepare_failed"
+            self._error = failure = snapshot_failure(error, fallback)
+            if isinstance(error, ArtifactError) and error.decks:
+                failure["decks"] = error.decks
+            if failure["code"] in {"source_scan_failed", "snapshot_pack_failed"}:
+                failure["reason"] = failure["code"]
+                failure["code"] = "snapshot_prepare_failed"
             self._next_scan = self.clock() + (5 if self._on_demand else RETRY_SECONDS)
-        self.runtime.logging_core.log_exception(
-            "preparation", "failed", error, stage="preparation"
-        )
+        logger = self.runtime.logging_core
+        fields = logger.exception_fields(error, stage="preparation")
+        fields.update(code=failure["code"], reason=failure.get("reason"))
+        logger.emit("error", "preparation", "failed", **fields)
 
     def refresh(
         self,
@@ -497,27 +557,19 @@ class PreparedSync:
         refresh_token=None,
     ):
         """不导出、不转换、不打包；只返回已准备版本或快速 pending。"""
-        now = self.clock()
         binding = (device_id, session_id, scope_id, base_snapshot_id)
-        with self._lock:
-            self._tokens = {
-                key: item for key, item in self._tokens.items() if now - item[1] < 600
-            }
-            if refresh_token is None:
-                if len(self._tokens) >= 64:
-                    raise SnapshotError(
-                        "snapshot_refresh_busy", status=503, retryable=True
-                    )
-                refresh_token = "r_" + secrets.token_hex(16)
-                self._tokens[refresh_token] = (binding, now)
-            elif self._tokens.get(refresh_token, (None,))[0] != binding:
-                raise SnapshotError("snapshot_refresh_token_invalid", status=409)
+        if refresh_token is not None:
+            with self._lock:
+                bound_request(self._tokens, refresh_token, binding, self.clock())
         gate = self.runtime.store.pull_gate(device_id, session_id)
         if not gate.allowed:
             raise SnapshotError(gate.reason or "pull_gate_blocked", status=409)
         if scope_id != self.runtime.default_sync_scope_id():
             raise SnapshotError("snapshot_refresh_scope_changed", status=409)
         with self._lock:
+            now = self.clock()
+            if refresh_token is not None:
+                item = bound_request(self._tokens, refresh_token, binding, now)
             # 已准备的快照可直接领取。较旧的快照先轻量复核，避免发送外部替换前的图片。
             if not self._requested and (
                 self._ready is None or self._source_recheck or self._validated_at is None
@@ -529,16 +581,24 @@ class PreparedSync:
                     self._started_at = now
                 self._waiting_host = False
                 self._next_scan = 0
+            if self._error:
+                if refresh_token is not None:
+                    item.finished = True
+                raise SnapshotError(self._error["code"], status=409, reason=self._error.get("reason"))
+            if refresh_token is None:
+                reserve_slot(self._tokens, now)
+                refresh_token = "r_" + secrets.token_hex(16)
+                item = self._tokens[refresh_token] = RefreshRequest(binding, now)
+            else:
+                item.last_poll = now
+                item.finished = False
             ready = self._ready if not self._source_recheck and not self._requested else None
-            error = self._error
         common = {
             "protocol": "x4-2",
             "profile_id": self.runtime.profile_id,
             "scope_id": scope_id,
             "refresh_token": refresh_token,
         }
-        if error:
-            raise SnapshotError(error, status=409)
         if (
             ready
             and ready["generation"] == self.runtime.collection_generation
@@ -554,6 +614,7 @@ class PreparedSync:
                 if self._source_recheck or self._ready is not ready:
                     common.pop("pull_required", None)
                     return 202, {**common, "state": "pending", "preparation": "scanning"}
+                item.finished = True
             return 200, {
                 **common,
                 "state": "ready",

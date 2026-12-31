@@ -2,20 +2,22 @@ from __future__ import annotations
 
 import http.client
 import json
+import secrets
 import socket
 import tempfile
 import time
 import unittest
-from dataclasses import replace
 import uuid
-import secrets
+from dataclasses import replace
 from pathlib import Path
 
 from inkcards_anki_bridge.device.auth import DeviceAuthenticator
 from inkcards_anki_bridge.device.routes import DeviceRouter, RouteLimits
 from inkcards_anki_bridge.device.server import DeviceServer, ServerLimits
+from inkcards_anki_bridge.error_catalog import lookup
 from inkcards_anki_bridge.services.inbox import InboxService
 from inkcards_anki_bridge.storage import ProfileStore
+from tests.http_capacity import two_pending_connections
 
 
 class DeviceServerTests(unittest.TestCase):
@@ -186,33 +188,19 @@ class DeviceServerTests(unittest.TestCase):
         sock.close()
 
     def test_concurrent_connection_cap_rejects_excess_work(self) -> None:
-        first = socket.create_connection(("127.0.0.1", self.server.port), timeout=2)
-        second = None
-        third = None
-        try:
-            first.sendall(
-                b"POST /v2/pair HTTP/1.1\r\nHost: localhost\r\n"
-                b"Content-Type: application/json\r\nContent-Length: 20\r\n\r\n"
-                b"{\"code\":"
-            )
-            second = socket.create_connection(("127.0.0.1", self.server.port), timeout=2)
-            second.sendall(
-                b"POST /v2/pair HTTP/1.1\r\nHost: localhost\r\n"
-                b"Content-Type: application/json\r\nContent-Length: 20\r\n\r\n"
-                b"{\"code\":"
-            )
-            third = socket.create_connection(("127.0.0.1", self.server.port), timeout=2)
+        with (
+            two_pending_connections(self.server) as address,
+            socket.create_connection(address, timeout=2) as third,
+        ):
             third.sendall(b"GET /v2/sync/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
             third.settimeout(2)
-            rejected = third.recv(512)
-            self.assertTrue(rejected.startswith(b"HTTP/1.1"))
-            self.assertIn(b"503", rejected)
-        finally:
-            first.close()
-            if second is not None:
-                second.close()
-            if third is not None:
-                third.close()
+            with http.client.HTTPResponse(third) as rejected:
+                rejected.begin()
+                self.assertEqual(rejected.version, 11)
+                self.assertEqual(rejected.status, 503)
+                code = json.loads(rejected.read())["error"]["code"]
+                self.assertEqual(code, "server_busy")
+                self.assertEqual(lookup(code).ref, "N09")
 
     def test_port_occupation_is_reported(self) -> None:
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

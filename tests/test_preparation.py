@@ -157,6 +157,57 @@ def test_background_prepares_without_device_and_sync_never_builds(scene):
     assert error.value.code == "snapshot_refresh_token_invalid"
 
 
+def test_polls_renew_only_the_bound_active_preparation(scene):
+    runtime, _, prepare, _ = scene
+    now = 0
+    prepare.clock = lambda: now
+    request = args(runtime)
+    status, body = runtime.refresh_pull(**request)
+    assert status == 202
+    poll = {**request, "refresh_token": body["refresh_token"]}
+    for now in (300, 600, 900, 1499):
+        assert runtime.refresh_pull(**poll)[0] == 202
+    now = 2000
+    for field in ("device_id", "session_id", "scope_id", "base_snapshot_id"):
+        with pytest.raises(SnapshotError) as invalid:
+            runtime.refresh_pull(**{**poll, field: "other"})
+        assert invalid.value.code == "snapshot_refresh_token_invalid"
+    now = 2099
+    with pytest.raises(SnapshotError) as expired:
+        runtime.refresh_pull(**poll)
+    assert expired.value.code == "snapshot_refresh_token_invalid"
+
+
+def test_ready_replies_are_replayable_without_exhausting_pending_slots(scene):
+    runtime, scanner, prepare, jobs = scene
+    request = args(runtime)
+    prepare.tick()
+    scanner.finish("source-1")
+    _, pending = runtime.refresh_pull(**request)
+    complete(runtime, prepare, jobs[-1])
+    for _ in range(128):
+        code, ready = runtime.refresh_pull(**request)
+        assert code == 200
+        assert runtime.refresh_pull(**request, refresh_token=ready["refresh_token"]) == (200, ready)
+    assert runtime.refresh_pull(**request, refresh_token=pending["refresh_token"])[0] == 200
+    assert len(prepare._tokens) <= 64
+
+
+def test_invalid_preparation_requests_cannot_consume_pending_slots(scene):
+    runtime, _, prepare, _ = scene
+    request = args(runtime)
+    for _ in range(65):
+        with pytest.raises(SnapshotError) as invalid:
+            runtime.refresh_pull(**{**request, "scope_id": "other"})
+        assert invalid.value.code == "snapshot_refresh_scope_changed"
+    assert not prepare._tokens
+    for _ in range(64):
+        assert runtime.refresh_pull(**request)[0] == 202
+    with pytest.raises(SnapshotError) as busy:
+        runtime.refresh_pull(**request)
+    assert busy.value.code == "snapshot_refresh_busy" and busy.value.retryable
+
+
 def test_stale_publication_is_retried_without_marking_refresh_failed(scene):
     runtime, scanner, prepare, jobs = scene
     prepare.tick()

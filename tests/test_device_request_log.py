@@ -3,23 +3,24 @@ from __future__ import annotations
 import concurrent.futures
 import http.client
 import json
+import secrets
 import socket
 import tempfile
 import time
 import unittest
-import secrets
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from inkcards_anki_bridge.device.auth import DeviceAuthenticator
-from inkcards_anki_bridge.device.routes import DeviceRouter, RouteLimits
 from inkcards_anki_bridge.device.request_log import DeviceRequestLog
+from inkcards_anki_bridge.device.routes import DeviceRouter, RouteLimits
 from inkcards_anki_bridge.device.server import DeviceServer, ServerLimits
 from inkcards_anki_bridge.logging_control import AddonLogger
 from inkcards_anki_bridge.services.inbox import InboxService
 from inkcards_anki_bridge.storage import ProfileStore
+from tests.http_capacity import two_pending_connections
 
 
 class DeviceRequestLogTests(unittest.TestCase):
@@ -265,33 +266,25 @@ class DeviceRequestLogTests(unittest.TestCase):
             ),
         )
         self.server.start()
-        sockets: list[socket.socket] = []
-        try:
-            for _ in range(2):
-                pending = socket.create_connection(("127.0.0.1", self.server.port), timeout=2)
-                pending.sendall(
-                    b"POST /v2/pair HTTP/1.1\r\n"
-                    b"Host: localhost\r\n"
-                    b"Content-Length: 100\r\n\r\n"
-                    b"{\"code\":"
-                )
-                sockets.append(pending)
-            rejected = socket.create_connection(("127.0.0.1", self.server.port), timeout=2)
+        with (
+            two_pending_connections(self.server) as address,
+            socket.create_connection(address, timeout=2) as rejected,
+        ):
             rejected.sendall(
                 b"POST /v2/pair?token=ADMISSION-SECRET HTTP/1.1\r\n"
                 b"Host: localhost\r\nContent-Length: 0\r\n\r\n"
             )
-            response = rejected.recv(512)
-            self.assertTrue(response.startswith(b"HTTP/1.1 503"))
-            rejected.close()
-        finally:
-            for pending in sockets:
-                pending.close()
+            with http.client.HTTPResponse(rejected) as response:
+                response.begin()
+                self.assertEqual(response.version, 11)
+                self.assertEqual(response.status, 503)
+                self.assertEqual(json.loads(response.read())["error"]["code"], "server_busy")
 
         rows = self.wait_for_events(1)
         self.assertTrue(any(row["error_code"] == "server_busy" for row in rows))
         rejection = next(row for row in rows if row["error_code"] == "server_busy")
         self.assertEqual(rejection["status"], 503)
+        self.assertEqual(rejection["support_id"], "N09")
         self.assertEqual(rejection["method"], "unknown")
         self.assertEqual(rejection["route"], "unknown")
         self.assertNotIn("ADMISSION-SECRET", self.log_path.read_text())

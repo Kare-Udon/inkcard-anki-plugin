@@ -61,6 +61,7 @@ class InkCardsDialog:
         *,
         parent: Any,
         runtime_provider: Callable[[], Any],
+        startup_error_provider: Callable[[], str | None] | None = None,
         config_writer: Callable[[bool], Any] | None = None,
         logging_policy_provider: Callable[[], Any] | None = None,
         logging_policy_writer: Callable[[Any], Any] | None = None,
@@ -71,6 +72,7 @@ class InkCardsDialog:
         self._presenter = presenter or InkCardsPresenter(
             runtime_provider,
             config_writer=config_writer,
+            startup_error_provider=startup_error_provider,
         )
         self._parent = parent
         self._runtime_provider = runtime_provider
@@ -79,6 +81,10 @@ class InkCardsDialog:
         self._logging_policy_writer = logging_policy_writer
         self._dialog = self._qt.QDialog(parent)
         self._dialog.setWindowTitle("InkCards · 牌组同步")
+        screen = self._dialog.screen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            self._dialog.resize(min(1000, available.width() - 40), min(650, available.height() - 60))
         set_modal = getattr(self._dialog, "setModal", None)
         if callable(set_modal):
             set_modal(False)
@@ -195,6 +201,9 @@ class InkCardsDialog:
         deck_header.addWidget(self._deck_title)
         deck_header.addWidget(self._deck_count_label)
         deck_header.addStretch(1)
+        self._retry_catalog_button = qt.QPushButton("重读牌组")
+        self._retry_catalog_button.clicked.connect(self._refresh)
+        deck_header.addWidget(self._retry_catalog_button)
         left.addLayout(deck_header)
         self._deck_description = qt.QLabel(
             "默认同步全部牌组，勾选右侧「排除」即可停止同步。"
@@ -223,6 +232,7 @@ class InkCardsDialog:
         left.addWidget(self._tree, 1)
         self._tree_empty_label = qt.QLabel()
         self._tree_empty_label.setObjectName("muted")
+        self._tree_empty_label.setWordWrap(True)
         left.addWidget(self._tree_empty_label)
         self._tree_hint = qt.QLabel(
             "新增牌组自动加入同步；排除父牌组会同时排除其子牌组。"
@@ -264,6 +274,16 @@ class InkCardsDialog:
         self._recent_sync_detail = qt.QLabel()
         self._recent_sync_detail.setWordWrap(True)
         side.addWidget(self._recent_sync_detail)
+        plain = getattr(getattr(qt.Qt, "TextFormat", qt.Qt), "PlainText", None)
+        if plain is not None:
+            for label in (self._status_detail, self._recent_sync_detail, self._device_summary):
+                label.setTextFormat(plain)
+        self._support_text = ""
+        self._copy_error_button = qt.QPushButton("复制错误信息")
+        self._copy_error_button.setMinimumWidth(self._copy_error_button.sizeHint().width())
+        self._copy_error_button.setToolTip("复制系统类型、版本、短码、步骤、HTTP 状态和已知错误码，不含牌组名或卡片")
+        self._copy_error_button.clicked.connect(self._copy_error)
+        status_layout.addWidget(self._copy_error_button)
         side.addStretch(1)
         self._lan_notice = qt.QLabel()
         self._lan_notice.setWordWrap(True)
@@ -381,9 +401,6 @@ class InkCardsDialog:
         self._tree.blockSignals(True)
         self._tree.clear()
         self._tree_item_by_id = {}
-        self._tree_empty_label.setText(
-            "" if decks else "正在读取牌组目录，或当前尚无牌组。"
-        )
         by_id = {item.deck_id: item for item in decks}
         parent_ids = self._parent_ids(decks)
         children: Dict[str, list[str]] = {item.deck_id: [] for item in decks}
@@ -522,34 +539,53 @@ class InkCardsDialog:
                 item.setExpanded(deck_id in self._expanded_deck_ids)
         self._revealing_filter = False
 
+    def _copy_error(self) -> None:
+        if self._support_text:
+            self._qt.QApplication.clipboard().setText(self._support_text)
+            self._copy_error_button.setText("已复制")
+
     def _render(self, state: ViewState) -> None:
         overview = state.sync_overview
         self._status_headline.setText(overview.headline)
         self._status_detail.setText(overview.detail)
         self._status_dot.setText("●" if overview.service_running else "○")
-        self._status_dot.setStyleSheet(
-            "color: #55c86a; font-size: 22px;"
-            if overview.service_running
-            else "color: #a3a7ad; font-size: 22px;"
-        )
-        self._deck_count_label.setText(
-            f"{len(state.decks)} 个牌组 · 已排除 {len(state.effective_excluded_deck_ids)} 个"
-        )
+        color = "#55c86a" if overview.service_running else "#a3a7ad"
+        if overview.support_text:
+            color = "#ffc267"
+        self._status_dot.setStyleSheet(f"color: {color}; font-size: 22px;")
+        summary = f"{len(state.decks)} 个牌组 · 已排除 {len(state.effective_excluded_deck_ids)} 个"
+        hint = "" if state.decks else "当前没有牌组。"
+        if not overview.service_running:
+            summary, hint = "服务不可用", ""
+        elif state.catalog_loading:
+            summary, hint = "正在读取牌组…", ""
+        elif state.catalog_error:
+            summary = "读取失败 · 显示上次结果" if state.decks else "读取失败"
+            hint = state.catalog_error if state.catalog_error != overview.detail else ""
+        self._deck_count_label.setText(summary)
+        self._tree_empty_label.setText(hint)
+        self._tree_empty_label.setVisible(bool(hint))
+        self._retry_catalog_button.setVisible(bool(state.catalog_error) and overview.service_running)
+        self._retry_catalog_button.setEnabled(not state.catalog_loading)
+        self._tree.setEnabled(overview.service_running and not state.catalog_error)
         self._effective_excluded_deck_ids = set(state.effective_excluded_deck_ids)
-        self._device_summary.setText(
-            "\n".join(overview.device_lines)
-            if overview.device_lines
-            else (
-                "尚未配对设备。添加设备后，在 X4 上输入配对码即可开始同步。"
-                if state.sync_overview.service_running
-                else "设备连接状态会在 InkCards 服务启动后显示。"
-            )
-        )
-        self._add_device_button.setVisible(not overview.device_lines)
+        if not overview.service_running:
+            devices = "设备连接状态会在 InkCards 服务启动后显示。"
+        elif not state.devices_loaded:
+            devices = "设备列表暂时不可用。"
+        else:
+            devices = "\n".join(overview.device_lines) or "尚未配对设备。添加设备后，在 X4 上输入配对码即可开始同步。"
+        self._device_summary.setText(devices)
+        self._add_device_button.setVisible(overview.service_running and state.devices_loaded and not overview.device_lines)
         self._add_device_button.setEnabled(state.buttons.add_device)
         self._recent_sync_label.setText(overview.recent_text)
         self._recent_sync_time_label.setText(overview.recent_time or "暂无同步时间")
-        self._recent_sync_detail.setText(overview.detail)
+        self._recent_sync_detail.setText(overview.recent_detail.replace(" · HTTP ", "\nHTTP "))
+        self._recent_sync_detail.setVisible(bool(overview.recent_detail))
+        if self._support_text != overview.support_text:
+            self._copy_error_button.setText("复制错误信息")
+        self._support_text = overview.support_text
+        self._copy_error_button.setVisible(bool(self._support_text))
         if not state.status.lan_enabled:
             self._lan_notice.setText(
                 "局域网连接未启用；需要时可在设置中开启。"
@@ -563,6 +599,7 @@ class InkCardsDialog:
             self._lan_notice.setText("\n".join(filter(None, (state.status.discovery_text, self._addresses))))
             self._open_settings_link.setVisible(False)
 
+        self._policy_message.setVisible(overview.service_running)
         if state.sync_policy_error:
             self._policy_message.setText(state.sync_policy_error)
             self._policy_message.setStyleSheet("color: #f0a29b;")

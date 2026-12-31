@@ -22,6 +22,7 @@ from .anki.operations import (
     QueryOpAdapter,
 )
 from .anki.snapshot_jobs import SnapshotCaptureDeferred, SnapshotJobManager
+from .error_catalog import describe, failure_code
 from .lifecycle import LifecycleController
 from .logging_control import AddonLogger, logging_policy_from_config, normalize_logging_policy
 from .profile_identity import load_or_create_profile_identity, profile_namespace
@@ -467,6 +468,7 @@ def _attach_compact_jobs(
                 "legacy_source_binding_mismatch", "legacy_source_required",
                 "legacy_source_changed", "preset_snapshot_conflict", "adopted_prestate_conflict",
                 "snapshot_day_context_missing", "snapshot_creation_time_missing",
+                "snapshot_timezone_missing", "snapshot_timezone_unsupported",
                 "snapshot_clock_config_conflict", "snapshot_context_unsupported",
                 "snapshot_counter_receipt_path_invalid", "snapshot_counter_generation_conflict",
                 "snapshot_counter_baseline_conflict", "snapshot_counter_receipt_path_missing",
@@ -726,13 +728,19 @@ def _attach_preparation(*, aqt_module, main_window, runtime):
     from aqt.utils import tooltip
     from .ui.presenter import device_version_message
     last_notice = None
+    last_fsrs_issue = None
 
     def tick() -> None:
-        nonlocal last_notice
+        nonlocal last_notice, last_fsrs_issue
         notice = runtime.device_version_notice
+        issue = preparation.fsrs_issue
+        if issue != last_fsrs_issue:
+            last_fsrs_issue = issue
+            if issue:
+                tooltip(describe(issue), period=10000, parent=main_window)
         if notice != last_notice:
             last_notice = notice
-            if notice:
+            if notice and not issue:
                 tooltip(device_version_message(notice), period=8000, parent=main_window)
         compact = runtime.compact_jobs
         if compact is not None:
@@ -797,6 +805,7 @@ def register_in_anki(
             register_tools_action(
                 aqt_module=aqt_module,
                 runtime_provider=lambda: existing.runtime,
+                startup_error_provider=lambda: existing.startup_error,
                 config_writer=lambda enabled: write_device_server_host(
                     aqt_module=aqt_module,
                     addon_module_name=module_name,
@@ -825,19 +834,32 @@ def register_in_anki(
     def addon_id_provider() -> str | None:
         return _addon_id(main_window, module_name)
 
+    def create_runtime() -> AddonRuntime:
+        try:
+            return start_in_anki(
+                aqt_module=aqt_module,
+                user_files_root=user_files_root,
+                addon_module_name=module_name,
+                config=config,
+                host=host,
+                port=port,
+                route_limits=route_limits,
+                server_limits=server_limits,
+                logging_core=logging_core,
+            )
+        except Exception as error:
+            # 启动失败时面板没有 runtime。由生命周期层记录日志，这里只做一次安全提示。
+            try:
+                from aqt.utils import tooltip
+
+                tooltip(describe(failure_code(error, "startup_failed")), period=12000, parent=main_window)
+            except Exception:
+                pass
+            raise
+
     controller = LifecycleController(
         gui_hooks=gui_hooks_module,
-        runtime_factory=lambda: start_in_anki(
-            aqt_module=aqt_module,
-            user_files_root=user_files_root,
-            addon_module_name=module_name,
-            config=config,
-            host=host,
-            port=port,
-            route_limits=route_limits,
-            server_limits=server_limits,
-            logging_core=logging_core,
-        ),
+        runtime_factory=create_runtime,
         # 只用 profile folder 做生命周期切换比较；identity namespace 由
         # start_in_anki 内的 ProfileIdentityStore 再次计算，绝不使用显示名建目录。
         profile_provider=lambda: str(_profile_folder(main_window)),
@@ -852,6 +874,7 @@ def register_in_anki(
         register_tools_action(
             aqt_module=aqt_module,
             runtime_provider=lambda: controller.runtime,
+            startup_error_provider=lambda: controller.startup_error,
             config_writer=lambda enabled: write_device_server_host(
                 aqt_module=aqt_module,
                 addon_module_name=module_name,

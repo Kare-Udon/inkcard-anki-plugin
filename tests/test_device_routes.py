@@ -8,6 +8,7 @@ import secrets
 from pathlib import Path
 from typing import Any, Dict, Tuple
 
+from inkcards_anki_bridge import __version__
 from inkcards_anki_bridge.device.auth import DeviceAuthenticator
 from inkcards_anki_bridge.device.routes import DeviceRouter, RouteLimits
 from inkcards_anki_bridge.services.inbox import InboxService
@@ -71,13 +72,14 @@ class DeviceRouteTests(unittest.TestCase):
         self.assertNotEqual(self.call("POST", "/v2/handshake", payload)[0], 200)
         self.assertFalse(events)
         for version, notice in [(None, "unknown"), ("bad", "unknown"), ("0.2.9", "old"),
-                                ("0.2.98", None), ("0.2.101", None), ("0.2.102", None), ("0.3.0", None), ("0.3.999", None), ("1.0.0", None)]:
+                                ("0.2.98", None), ("0.2.101", None), ("0.2.102", None), ("0.3.0", None),
+                                ("0.3.999", None), ("0.4.0", None), ("0.4.999", None), ("1.0.0", None)]:
             headers = dict(self.headers)
             if version:
                 headers["x-inkcards-version"] = version
             status, body = self.call("POST", "/v2/handshake", payload, headers)
             self.assertEqual(status, 200)
-            self.assertEqual(body["plugin_version"], "0.3.0")
+            self.assertEqual(body["plugin_version"], __version__)
             self.assertEqual(body["device_update_required"], notice == "old")
             self.assertEqual(events[-1], ("compatibility", {"notice": notice}))
 

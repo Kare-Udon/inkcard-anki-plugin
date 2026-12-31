@@ -13,6 +13,7 @@ from enum import Enum
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from ..adapter import AnkiAdapterError
+from ..error_catalog import describe
 from .adapter_260801 import (
     DEFAULT_MAX_DECK_CATALOG_SIZE,
     DEFAULT_MAX_SCOPE_CARD_IDS,
@@ -326,7 +327,7 @@ def build_deck_preflight(
         ))
         restrictions = checker(collection, covered)
         if restrictions:
-            raise CatalogJobError(restrictions[0], '当前设备不支持该 FSRS 短期或空学习步配置', status=409)
+            raise CatalogJobError(restrictions[0], describe(restrictions[0]), status=409)
     try:
         # adapter 只暴露官方 DeckManager.card_count()；这里固定传入
         # include_subdecks=True，以保持 Anki 搜索语义。

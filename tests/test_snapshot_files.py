@@ -9,6 +9,7 @@ import unittest
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
+from unittest.mock import patch
 
 from inkcards_anki_bridge.anki.application_context import CapturedApplicationContext
 from inkcards_anki_bridge.anki.models import (
@@ -26,7 +27,11 @@ from inkcards_anki_bridge.device.routes import DeviceRouter, RouteLimits
 from inkcards_anki_bridge.device.server import DeviceServer
 from inkcards_anki_bridge.domain.sync_gate import ImmutableReviewEvent
 from inkcards_anki_bridge.services.inbox import InboxService
-from inkcards_anki_bridge.services.snapshot_files import SnapshotFilesService
+from inkcards_anki_bridge.services.snapshot_files import (
+    MAX_PAGE_BYTES,
+    ArtifactError,
+    SnapshotFilesService,
+)
 from inkcards_anki_bridge.services.snapshots import SnapshotService
 from inkcards_anki_bridge.storage import ProfileStore
 
@@ -113,7 +118,7 @@ def descriptors(service: SnapshotFilesService, opened: Dict[str, Any]) -> List[D
 
 class SnapshotFilesHttpTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tempdir = tempfile.TemporaryDirectory(prefix="inkcards-artifacts-", dir="/private/tmp")
+        self.tempdir = tempfile.TemporaryDirectory(prefix="inkcards-artifacts-")
         self.store = ProfileStore(Path(self.tempdir.name), profile_id="profile-a")
         self.auth = DeviceAuthenticator(self.store, clock=lambda: 1_800_000_000_000)
         self.inbox = InboxService(self.store)
@@ -157,6 +162,8 @@ class SnapshotFilesHttpTests(unittest.TestCase):
     def tearDown(self) -> None:
         if self.server is not None:
             self.server.stop()
+            self.server.request_log.logger.close()
+        self.router.logger.close()
         self.store.close()
         self.tempdir.cleanup()
 
@@ -190,6 +197,80 @@ class SnapshotFilesHttpTests(unittest.TestCase):
         except (UnicodeDecodeError, ValueError):
             payload_value = raw
         return status, payload_value, response_headers
+
+    def test_descriptor_pages_only_encode_each_final_page_once(self):
+        with patch.object(
+            SnapshotFilesService, "_descriptor_page", wraps=SnapshotFilesService._descriptor_page
+        ) as encode:
+            manifest = self.files._prepare_snapshot(self.store.get_snapshot(self.published.snapshot_id))
+        self.assertEqual(encode.call_count, len(manifest["descriptor_pages"]))
+
+    def test_descriptor_pages_match_existing_wire_bytes_at_page_boundaries(self):
+        service = SnapshotFilesService
+        a = {"id": "中文", "queue": [["新卡", 2**40]], "name": 'a"b'}
+        b = {"name": ""}
+        b["name"] = "x" * (MAX_PAGE_BYTES - len(service._descriptor_page([a, b])[0]))
+        full = service._descriptor_page([a, b])
+        self.assertEqual(len(full[0]), MAX_PAGE_BYTES)
+        self.assertEqual(service._descriptor_pages([]), [])
+        self.assertEqual(
+            service._descriptor_pages([a, b, a]), [full, service._descriptor_page([a])],
+        )
+        b["name"] += "x"
+        self.assertEqual(
+            service._descriptor_pages([a, b]),
+            [service._descriptor_page([a]), service._descriptor_page([b])],
+        )
+        for prefix in ([], [a]):
+            with self.assertRaises(ArtifactError) as raised:
+                service._descriptor_pages([*prefix, {"name": "x" * MAX_PAGE_BYTES}])
+            self.assertEqual(raised.exception.code, "artifact_descriptor_too_large")
+            self.assertEqual(raised.exception.status, 413)
+
+    def test_only_daily_limits_may_differ_across_synced_decks(self):
+        base = make_snapshot([
+            {"card_id": str(i), "note_id": str(i + 10), "ordinal": i - 1, "question": "问", "answer": "答"}
+            for i in (1, 2)
+        ])
+
+        def prepare(deck_limits=None, **changes):
+            second = dataclasses.replace(
+                base.decks[0], deck_id="21", name="乙",
+                preset_id="preset-b" if changes else "preset-a", **(deck_limits or {}),
+            )
+            other = dataclasses.replace(base.presets[0], preset_id="preset-b", **changes)
+            sample = dataclasses.replace(
+                base, manifest=dataclasses.replace(base.manifest, scope_deck_ids=("20", "21")),
+                decks=(*base.decks, second), presets=(*base.presets, other),
+                cards=(base.cards[0], dataclasses.replace(base.cards[1], deck_id="21")),
+            )
+            publication = self.snapshots.publish(sample, scope_id="deck:language", generation=0)
+            manifest = self.files._prepare_snapshot(self.store.get_snapshot(publication.snapshot_id))
+            self.assertEqual(manifest["card_count"], 2)
+            return manifest["metadata"]["config"]
+
+        original = prepare()
+        self.assertEqual((original["new_limit"], original["review_limit"]), (20, 200))
+        for field in ("new_limit", "review_limit"):
+            with self.subTest(deck=field):
+                self.assertEqual(prepare({field: 0}), {**original, field: 0})
+            with self.subTest(preset=field):
+                self.assertEqual(prepare(**{field: 0}), original)
+        for key, value in (
+            ("fsrs_params", {"version": 6, "params": [2.0, 4.0]}),
+            ("desired_retention", 0.82), ("learning_steps", (2, 12)),
+            ("relearning_steps", (11,)), ("max_interval_days", 10000),
+        ):
+            with self.subTest(preset=key), self.assertRaises(ArtifactError) as raised:
+                prepare(**{key: value})
+            self.assertEqual(raised.exception.code, "scheduler_mixed_preset_unsupported")
+            self.assertEqual(raised.exception.reason, "mixed_" + key)
+            self.assertEqual(raised.exception.decks, ("Deck", "乙"))
+
+        with self.assertRaises(ArtifactError) as invalid:
+            prepare(learning_steps=(1440,))
+        self.assertEqual(invalid.exception.code, "scheduler_preset_invalid")
+        self.assertEqual(invalid.exception.reason, "learning_steps_unavailable")
 
     def open_artifacts(self, known_file_ids: List[str] | None = None) -> Dict[str, Any]:
         status, opened, _ = self.request(
@@ -675,7 +756,6 @@ if __name__ == "__main__":
 
 
 def test_incremental_slot_encoding(tmp_path):
-    from unittest.mock import patch
     from inkcards_anki_bridge.services import snapshot_files as module
 
     store = ProfileStore(tmp_path, profile_id="profile-a")

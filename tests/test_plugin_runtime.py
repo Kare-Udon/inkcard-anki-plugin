@@ -173,18 +173,21 @@ class PluginRuntimeTests(unittest.TestCase):
         self.assertEqual(calls[1][4], "approved-authorization")
 
         # 只读授权拒绝不能被宿主包装成已写入后的 unknown。
-        original_authorize = FakeService.authorize_next
-        def reject_context(*_args, **_kwargs):
-            raise FakeApplicationError("snapshot_application_context_missing")
-        FakeService.authorize_next = reject_context
-        try:
-            rejected = manager._apply_one(collection, "device-a", "session-a", context)
-            self.assertEqual(rejected.status, "blocked")
-            self.assertEqual(rejected.reason, "snapshot_application_context_missing")
-            self.assertIsInstance(rejected.changes, FakeOpChanges)
-            self.assertEqual(rejected.generation_after, 7)
-        finally:
-            FakeService.authorize_next = original_authorize
+        for code in (
+            "snapshot_application_context_missing",
+            "snapshot_timezone_missing",
+            "snapshot_timezone_unsupported",
+        ):
+            with self.subTest(code=code), patch.object(
+                FakeService, "authorize_next", side_effect=FakeApplicationError(code)
+            ):
+                calls.clear()
+                rejected = manager._apply_one(collection, "device-a", "session-a", context)
+                self.assertEqual(rejected.status, "blocked")
+                self.assertEqual(rejected.reason, code)
+                self.assertIsInstance(rejected.changes, FakeOpChanges)
+                self.assertEqual(rejected.generation_after, 7)
+                self.assertEqual(calls, [])
 
         calls.clear()
         main_window.state = "review"

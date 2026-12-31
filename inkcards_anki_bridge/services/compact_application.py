@@ -744,8 +744,7 @@ class CompactApplicationService:
         native_card_hex = raw_final.get("native_card_hex")
         if not isinstance(native_card_hex, str) or not native_card_hex:
             raise CompactApplicationError("compact_predecessor_native_receipt_missing", "前序读回未绑定原始卡片位型")
-        return {**after, "native_card_hex": native_card_hex,
-                "native_revlogs_sha256": json_sha256(raw_final["native_revlogs"]) if isinstance(raw_final.get("native_revlogs"), list) else None}
+        return {**after, "native_card_hex": native_card_hex, "native_revlogs": raw_final.get("native_revlogs")}
 
     def _snapshot_counter_baseline(
         self, snapshot: Any, collection_identity: str, generation: int

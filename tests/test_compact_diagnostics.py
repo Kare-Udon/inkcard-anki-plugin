@@ -152,6 +152,8 @@ class CompactDiagnosticsTests(unittest.TestCase):
                     data = self.last_record(sink)
                     self.assertEqual(data["state"], job.state.value)
                     self.assertEqual(data["reason"], job.to_dict()["reason"])
+                    # 返回值来自第 0 代，当前宿主是第 7 代；异常分支才有可用的时钟证据。
+                    self.assertEqual(data["support_id"], "A13" if thrown else "A18")
                     if thrown:
                         self.assertEqual(
                             data["exception"]["code"], "snapshot_clock_config_conflict"

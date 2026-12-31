@@ -54,10 +54,12 @@ class ToolsUiRegistration:
         logging_policy_writer: Optional[Callable[[Any], Any]],
         dialog_factory: Optional[Callable[..., Any]],
         qt_module: Any,
+        startup_error_provider: Optional[Callable[[], Optional[str]]] = None,
     ) -> None:
         self.main_window = main_window
         self.action = action
         self._runtime_provider = runtime_provider
+        self._startup_error_provider = startup_error_provider
         self._config_writer = config_writer
         self._logging_policy_provider = logging_policy_provider
         self._logging_policy_writer = logging_policy_writer
@@ -84,6 +86,8 @@ class ToolsUiRegistration:
                 config_writer=self._config_writer,
                 qt_module=self._qt,
             )
+            if self._startup_error_provider is not None:
+                kwargs["startup_error_provider"] = self._startup_error_provider
             if self._logging_policy_provider is not None:
                 kwargs["logging_policy_provider"] = self._logging_policy_provider
             if self._logging_policy_writer is not None:
@@ -125,6 +129,7 @@ def register_tools_action(
     logging_policy_writer: Optional[Callable[[Any], Any]] = None,
     qt_module: Any = None,
     dialog_factory: Optional[Callable[..., Any]] = None,
+    startup_error_provider: Optional[Callable[[], Optional[str]]] = None,
 ) -> Optional[ToolsUiRegistration]:
     """在 ``mw.form.menuTools`` 只注册一个可复用的 InkCards action。"""
 
@@ -156,6 +161,7 @@ def register_tools_action(
         main_window=main_window,
         action=action,
         runtime_provider=runtime_provider,
+        startup_error_provider=startup_error_provider,
         config_writer=config_writer,
         logging_policy_provider=logging_policy_provider,
         logging_policy_writer=logging_policy_writer,

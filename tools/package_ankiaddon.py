@@ -21,7 +21,7 @@ from typing import Iterable, Mapping, Sequence, Tuple
 
 
 PACKAGE_ID = "inkcards_anki_bridge"
-HUMAN_VERSION = "0.3.0"
+HUMAN_VERSION = "0.4.0"
 VERSION = HUMAN_VERSION
 ARCHIVE_FILENAME = f"InkCards-Anki-Bridge-{HUMAN_VERSION}.ankiaddon"
 MIN_POINT_VERSION = 260801
@@ -49,6 +49,7 @@ BRIDGE_TOP_FILES = frozenset(
     {
         "__init__.py",
         "adapter.py",
+        "error_catalog.py",
         "lifecycle.py",
         "logging_control.py",
         "plugin.py",

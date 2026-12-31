@@ -27,7 +27,7 @@ from .adopted_restore import (
     parse_adopted_source,
     verify_adopted_prestate,
 )
-from .application_context import SnapshotApplicationContext
+from .application_context import WRITEBACK_TIMEZONE, SnapshotApplicationContext
 from .compatibility import CompatibilityError, canonical_anki_version, supports_compact_anki_build
 from .compact_projection import (
     MAX_ANSWERED_AT_MS,
@@ -408,7 +408,7 @@ def _snapshot_timezone(
         zone = manifest.get("timezone", snapshot.get("timezone", day_table.get("timezone")))
     if not isinstance(zone, str) or not zone:
         raise CompactNativeError("snapshot_timezone_missing", "snapshot timezone evidence is absent")
-    if zone != "Asia/Shanghai":
+    if zone != WRITEBACK_TIMEZONE:
         raise CompactNativeError("snapshot_timezone_unsupported", "本版本只验证了 Asia/Shanghai 的固定日界历史策略")
     return zone
 
@@ -619,8 +619,7 @@ def create_apply_authorization(
                 _verify_snapshot_card(collection, card, snapshot_card, application_context, adopted_missing_lrt=adopted)
             else:
                 _verify_predecessor_card(before_card, predecessor_card)
-                if predecessor.get("native_card_hex") != _capture_native_card_hex(collection, card_id):
-                    raise CompactNativeError("predecessor_native_state_conflict", "当前原始卡片状态与已应用收据的原生读回不符")
+                _verify_predecessor_native(collection, card_id, predecessor)
     except CompactProjectionError as exc:
         raise CompactNativeError(exc.code, exc.message) from exc
 
@@ -665,20 +664,23 @@ def create_apply_authorization(
     except CompactProjectionError as exc:
         raise CompactNativeError(exc.code, exc.message) from exc
 
-    if baseline_proof_json is not None:
+    if baseline_proof_json is not None and (
+        predecessor_after is None or _snapshot_supersedes_predecessor(predecessor_after, application_context)
+    ):
         # 完整历史也必须能追溯，不能用 cached last_review_time 代替历史证据。
         expected_history = application_context.source.card_review_log_hashes.get(str(card_id))
         if expected_history is None:
             expected_history = application_context.source.card_last_review_time_sources.get(str(card_id), {}).get("revlog_sha256")
-        if predecessor_after is not None and not _snapshot_supersedes_predecessor(predecessor_after, application_context):
-            expected_history = predecessor_after.get("native_revlogs_sha256")
         if expected_history is None:
             raise CompactNativeError("compatibility_history_unproven", "旧快照缺少完整历史摘要，不能跨版本授权")
-        observed_history = json_sha256([list(row) for row in collection.db.all(
-            "SELECT id,cid,usn,ease,ivl,lastIvl,factor,time,type FROM revlog WHERE cid=? ORDER BY id", card_id
-        )])
-        if observed_history != expected_history:
-            raise CompactNativeError("snapshot_last_review_source_conflict", "版本间隙中的完整复习历史已变化")
+        history = _native_revlogs(collection, card_id)
+        if json_sha256(history) != expected_history:
+            # 新快照发布后，Anki 同步可能给卡片和未同步的复习记录统一分配 USN。
+            # 仅当已核验收据能重建该快照的完整历史时，才按同卡收据规则逐字段验证。
+            previous = predecessor_after and predecessor_after.get("native_revlogs")
+            if not isinstance(previous, list) or json_sha256(previous) != expected_history:
+                raise CompactNativeError("snapshot_last_review_source_conflict", "版本间隙中的完整复习历史已变化")
+            verify_receipt_native(predecessor_after, _capture_native_card_hex(collection, card_id), history)
 
     _, verified_counters = _verify_snapshot_deck_context(
         collection, snapshot_map, deck_id, application_context,
@@ -801,6 +803,47 @@ def _capture_native_card_hex(collection: Any, card_id: int) -> str:
 
     card = collection._backend.get_card(card_id)
     return card.SerializeToString(deterministic=True).hex()
+
+
+def _native_revlogs(collection: Any, card_id: int) -> list[list[int]]:
+    return [list(row) for row in collection.db.all(
+        "SELECT id,cid,usn,ease,ivl,lastIvl,factor,time,type FROM revlog WHERE cid=? ORDER BY id", card_id
+    )]
+
+
+def _verify_predecessor_native(collection: Any, card_id: int, predecessor: Mapping[str, Any]) -> None:
+    verify_receipt_native(predecessor, _capture_native_card_hex(collection, card_id),
+                          _native_revlogs(collection, card_id))
+
+
+def verify_receipt_native(predecessor: Mapping[str, Any], current_hex: str, history: list) -> None:
+    """仅在比对前序收据时还原 AnkiWeb 分配的 USN，实际写入前的证据保留原值。"""
+    expected = predecessor.get("native_card_hex")
+    assigned = None
+    if not isinstance(current_hex, str) or not current_hex:
+        raise CompactNativeError("predecessor_native_state_conflict", "缺少原始卡片状态")
+    if current_hex != expected:
+        from anki.cards_pb2 import Card
+        from google.protobuf.message import DecodeError
+        try:
+            card = Card.FromString(bytes.fromhex(current_hex))
+        except (ValueError, DecodeError) as exc:
+            raise CompactNativeError("predecessor_native_state_conflict", "原始卡片状态无效") from exc
+        assigned = card.usn
+        card.usn = -1
+        if assigned < 0 or card.SerializeToString(deterministic=True).hex() != expected:
+            raise CompactNativeError("predecessor_native_state_conflict", "原始卡片状态与前序已应用收据不符")
+
+    previous = predecessor.get("native_revlogs")
+    if not isinstance(previous, list) or not isinstance(history, list) or len(previous) != len(history):
+        raise CompactNativeError("snapshot_last_review_source_conflict", "完整复习历史与前序已应用收据不符")
+    for old, new in zip(previous, history):
+        if not isinstance(old, list) or not isinstance(new, list) or len(old) != 9 or len(new) != 9:
+            raise CompactNativeError("snapshot_last_review_source_conflict", "复习记录字段不完整")
+        if assigned is not None and old[2] == -1 and new[2] == assigned:
+            new = [*new[:2], -1, *new[3:]]
+        if old != new:
+            raise CompactNativeError("snapshot_last_review_source_conflict", "完整复习历史与前序已应用收据不符")
 
 
 def _as_f32(value: float) -> float:
@@ -1062,11 +1105,7 @@ def _capture_state(collection: Any, card_id: int, deck_ids: tuple[int, ...]) -> 
         "review_logs": _get_review_logs(collection, card_id),
         "counters": _capture_counters(collection, deck_ids),
         "native_card_hex": _capture_native_card_hex(collection, card_id),
-        "native_revlogs": [
-            list(row) for row in collection.db.all(
-                "SELECT id,cid,usn,ease,ivl,lastIvl,factor,time,type FROM revlog WHERE cid=? ORDER BY id", card_id
-            )
-        ],
+        "native_revlogs": _native_revlogs(collection, card_id),
     }
 
 
@@ -1278,8 +1317,7 @@ class AnkiCompactAdapter:
                 _verify_snapshot_card(collection, card, snapshot_card, application_context, adopted_missing_lrt=authorization.mode == "adopted_restore")
             else:
                 _verify_predecessor_card(before_card, predecessor_card)
-                if predecessor.get("native_card_hex") != _capture_native_card_hex(collection, card_id):
-                    raise CompactNativeError("predecessor_native_state_conflict", "原始卡片状态与前序已应用收据不符")
+                _verify_predecessor_native(collection, card_id, predecessor)
         try:
             verify_scheduler_state(before_card)
             anki_rating, rating_name = map_rating(event_map.get("rating"))

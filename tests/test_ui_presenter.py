@@ -392,7 +392,7 @@ class PresenterTests(unittest.TestCase):
         }
         self.presenter.refresh_status()
         detail = self.presenter.view().sync_overview.detail
-        self.assertIn("32,768", detail)
+        self.assertIn("100,000", detail)
         self.assertIn("排除一些牌组", detail)
 
         self.runtime.raw_status["sync"]["error"] = {

@@ -554,6 +554,7 @@ class PluginUiTests(unittest.TestCase):
         self.assertEqual(dialog._logging_level.currentData(), "debug")
         self.assertTrue(dialog._logging_console.isChecked())
         self.assertIn("未保存", dialog._logging_message.text_value)
+        self.assertIn("B11", dialog._logging_message.text_value)
         self.assertNotIn("TOKEN", dialog._logging_message.text_value)
 
     def test_device_list_actions_use_selected_slot_and_cancellation_is_unchanged(

@@ -181,6 +181,44 @@ class PullRefreshRuntimeTests(unittest.TestCase):
             finally:
                 runtime.stop()
 
+    def test_active_poll_survives_long_preparation_and_completed_jobs_release_capacity(self):
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "inkcards_anki_bridge.runtime.DeviceServer", FakeServer
+        ):
+            runtime = AddonRuntime(profile_id="profile-a", root=Path(temp), port=0).start()
+            try:
+                runtime.store.register_device("device-a", "device-token-a")
+                runtime.store.open_session("device-a", "session-a")
+                scope = make_scope(card_ids=None, deck_ids=["20"]).scope_id
+                publication = runtime.snapshots.publish(
+                    snapshot(42), scope_id=scope, source_scope={"kind": "deck", "ids": ["20"]},
+                )
+                manager = FakeManager()
+                runtime.attach_snapshot_jobs(manager)
+                args = {"device_id": "device-a", "session_id": "session-a", "scope_id": scope}
+                with patch("inkcards_anki_bridge.runtime.time.monotonic") as clock:
+                    clock.return_value = 0
+                    _, pending = runtime.refresh_pull(**args)
+                    poll = dict(**args, refresh_token=pending["refresh_token"])
+                    for second in (500, 900):
+                        clock.return_value = second
+                        self.assertEqual(runtime.refresh_pull(**poll)[0], 202)
+                    clock.return_value = 1500
+                    with self.assertRaises(SnapshotError) as invalid:
+                        runtime.refresh_pull(**poll)
+                    self.assertEqual(invalid.exception.code, "snapshot_refresh_token_invalid")
+                    for _ in range(70):
+                        _, pending = runtime.refresh_pull(**args)
+                        manager.job.state = SnapshotJobState.PUBLISHED
+                        manager.job.result = publication
+                        poll = dict(**args, refresh_token=pending["refresh_token"])
+                        ready = runtime.refresh_pull(**poll)
+                        self.assertEqual(ready[0], 200)
+                        self.assertEqual(runtime.refresh_pull(**poll), ready)
+                    self.assertLessEqual(len(runtime._refresh_requests), 64)
+            finally:
+                runtime.stop()
+
     def test_pending_poll_ready_date_only_and_identity_binding(self):
         with tempfile.TemporaryDirectory() as temp, patch(
             "inkcards_anki_bridge.runtime.DeviceServer", FakeServer

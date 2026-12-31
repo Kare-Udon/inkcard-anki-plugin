@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from ..error_catalog import describe, failure_code
 from ..logging_control import DEFAULT_LOGGING_POLICY, normalize_logging_policy
 from .presenter import InkCardsPresenter, ViewState
 
@@ -145,9 +146,10 @@ class SettingsDialog:
         )
         try:
             writer(selected)
-        except Exception:
+        except Exception as error:
             self._restore_logging_controls()
-            self._logging_message.setText("日志设置未保存，已保留原值。")
+            hint = describe(failure_code(error, "config_write_failed"))
+            self._logging_message.setText(f"日志设置未保存，已保留原值。{hint}")
             return
         self._logging_policy = selected
         self._logging_message.setText("日志设置已保存并立即生效。")

@@ -101,6 +101,25 @@ class LifecycleTests(unittest.TestCase):
             emit(refresh, None)
             self.assertEqual(runtime.note_external_collection_change.call_count, 3)
 
+    def test_empty_collection_op_requests_recheck_without_declaring_an_edit(self):
+        self.hooks.operation_did_execute = FakeHook()
+        self.controller.register()
+        self.hooks.profile_did_open.emit()
+        runtime = self.created[0]
+        runtime.recheck_collection_source = Mock()
+        runtime.note_external_collection_change = Mock()
+        emit = self.hooks.operation_did_execute.emit
+        # 旧 DeckManager.update_config() 写入了预设，但紧随的 update_dict()
+        # 如未改变牌组自身，返回的 OpChanges 不含任何字段。
+        emit(SimpleNamespace(ListFields=lambda: []), None)
+        runtime.recheck_collection_source.assert_called_once_with()
+        runtime.note_external_collection_change.assert_not_called()
+        emit(SimpleNamespace(ListFields=lambda: [("browser_table", True)]), None)
+        runtime.recheck_collection_source.assert_called_once_with()
+        self.profile = "Another profile"
+        emit(SimpleNamespace(ListFields=lambda: []), None)
+        runtime.recheck_collection_source.assert_called_once_with()
+
     def test_external_changes_advance_current_runtime_and_own_late_callbacks_do_not(self) -> None:
         from inkcards_anki_bridge.anki.operations import CompactOperationInitiator
         self.hooks.operation_did_execute = FakeHook()

@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import Mock
 
 from inkcards_anki_bridge.device.auth import DeviceAuthenticator
 from inkcards_anki_bridge.device.routes import DeviceRouter, RouteLimits
@@ -14,6 +16,7 @@ from inkcards_anki_bridge.storage import CommitUnknownError, ProfileStore
 
 class CompactRouteTests(unittest.TestCase):
     def test_blocked_job_is_a_terminal_sync_phase_with_its_reason(self):
+        self.router.sync_observer = Mock()
         self.call("/v3/reviews/compact", self.batch(1, [[1, 3, 1000, 20]]))
         for state in ("blocked", "conflict", "failed", "unknown", "canceled", "stale_result_dropped"):
             with self.subTest(state=state):
@@ -26,6 +29,9 @@ class CompactRouteTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertIn(body["phase"], ("blocked", "reconcile_application"))
                 self.assertEqual(body["last_error"], "snapshot_counter_receipt_path_invalid")
+                self.router.sync_observer.assert_called_with(
+                    "failed", error={"code": body["last_error"]}, request_path="/v2/sync/status"
+                )
 
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
@@ -71,7 +77,7 @@ class CompactRouteTests(unittest.TestCase):
         self.assertEqual(first["ack_semantics"], "durably_received_not_applied")
         self.assertEqual(self.store.count_events(), 0)
         self.assertEqual(self.store.query_applications("device-a", "session-a"), [])
-        with self.store.connect() as db:
+        with closing(self.store.connect()) as db:
             row = db.execute("SELECT card_id,card_index FROM compact_events").fetchone()
             self.assertEqual((row["card_id"], row["card_index"]), ("card-two", 2))
         self.assertEqual(self.store.pull_gate("device-a", "session-a").reason,
@@ -227,7 +233,7 @@ class CompactRouteTests(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertEqual(body["error"]["code"], "receipt_conflict")
         self.assertNotIn("receipts", body)
-        with self.store.connect() as db:
+        with closing(self.store.connect()) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM compact_events").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM compact_conflicts").fetchone()[0], 1)
         self.assertEqual(self.store.pull_gate("device-a", "session-a").reason,

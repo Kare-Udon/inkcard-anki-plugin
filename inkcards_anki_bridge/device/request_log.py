@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ..error_catalog import snapshot_reason
 from ..logging_control import AddonLogger, MAX_LOG_BYTES
 
 
@@ -76,6 +77,8 @@ class DeviceRequestLog:
             payload = json.loads(body.decode("utf-8"))
             error = payload.get("error") if isinstance(payload, dict) else None
             candidate = error.get("code") if isinstance(error, dict) else None
+            if isinstance(candidate, str):
+                candidate = snapshot_reason(candidate, error.get("reason")) or candidate
         except Exception:
             candidate = None
         return _safe_code(candidate) or "unknown"

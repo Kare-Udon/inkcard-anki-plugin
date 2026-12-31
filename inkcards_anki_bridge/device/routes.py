@@ -16,6 +16,7 @@ import threading
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .. import __version__
+from ..error_catalog import BY_CODE, snapshot_reason
 from ..domain.sync_gate import LUA_SAFE_INTEGER_MAX, ImmutableReviewEvent
 from ..services.inbox import InboxService
 from ..logging_control import AddonLogger
@@ -205,8 +206,15 @@ class DeviceRouter:
             },
         )
 
-    def _error(self, code: str, status: int, retryable: bool = False) -> RouteResponse:
-        return self._response(status, error_envelope(code, retryable=retryable))
+    def _error(self, code: str, status: int, retryable: bool = False, *, reason: str | None = None) -> RouteResponse:
+        payload = error_envelope(code, retryable=retryable)
+        cause = snapshot_reason(code, reason)
+        if cause:
+            payload["error"]["reason"] = cause
+            # 附加信息不能把原有拒绝挤成 413。
+            if len(encode_json(payload)) > self.limits.max_response_bytes:
+                del payload["error"]["reason"]
+        return self._response(status, payload)
 
     @staticmethod
     def _text(value: Any, *, code: str = "invalid_request", maximum: int = 256) -> str:
@@ -268,6 +276,7 @@ class DeviceRouter:
     ) -> RouteResponse:
         response = self._dispatch(method, path, headers, body)
         if self.sync_observer is not None and path in {
+            "/v2/reviews", "/v2/receipts", "/v3/reviews/compact", "/v3/receipts/compact", "/v2/sync/status",
             "/v2/pull/refresh", "/v2/pull/open", "/v2/pull/page", "/v2/pull/commit",
             "/v2/artifacts/open", "/v2/artifacts/manifest", "/v2/artifacts/file", "/v2/artifacts/batch", "/v2/artifacts/present",
             "/v2/artifacts/commit", "/v2/artifacts/status",
@@ -278,7 +287,7 @@ class DeviceRouter:
                     error = payload.get("error", "sync_failed")
                     if isinstance(error, str):
                         error = {"code": error}
-                    self.sync_observer("failed", error=error, request_path=path)
+                    self.sync_observer("failed", error=error, request_path=path, http_status=response.status)
                 except (TypeError, ValueError):
                     pass
             elif response.status == 200 and path in {
@@ -316,7 +325,10 @@ class DeviceRouter:
         except SyncPolicyError as error:
             return self._error(error.code, 409)
         except SnapshotError as error:
-            return self._error(error.code, error.status, error.retryable)
+            details = (path == "/v2/pull/refresh"
+                       and DeviceAuthenticator._header(headers, "X-InkCards-Error-Details") == "1")
+            return self._error(error.code, error.status, error.retryable,
+                               reason=error.reason if details else None)
         except ArtifactError as error:
             return self._error(error.code, error.status, error.retryable)
         except CommitUnknownError as error:
@@ -451,6 +463,7 @@ class DeviceRouter:
                     "max_review_events": self.limits.max_review_events,
                 },
                 "capabilities": {
+                    "error_details_v1": True,
                     "reviews": True,
                     "receipts": True,
                     "sync_status": True,
@@ -1156,6 +1169,13 @@ class DeviceRouter:
             if job_state in {"blocked", "conflict", "failed", "canceled", "stale_result_dropped", "unavailable", "unknown"}:
                 response_payload["phase"] = "reconcile_application" if job_state == "unknown" else "blocked"
                 response_payload["last_error"] = compact_job.get("reason") or "compact_application_blocked"
+        # HTTP 200 仅代表读到了状态。Anki 写回也可能已明确阻断或需要核对。
+        phase = response_payload["phase"]
+        if self.sync_observer is not None and phase in {"blocked", "recover_application", "reconcile_application"}:
+            cause = response_payload["last_error"]
+            if not isinstance(cause, str) or cause not in BY_CODE:
+                cause = "application_" + phase
+            self.sync_observer("failed", error={"code": cause}, request_path="/v2/sync/status")
         response_payload["compact_application_capability"] = self._compact_capabilities()
         if base_snapshot_id is not None and self.skip_pull_reader is not None:
             response_payload["pull_required"] = not self.skip_pull_reader(principal.device_id, session_id, base_snapshot_id)
